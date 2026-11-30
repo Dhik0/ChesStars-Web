@@ -1,8 +1,8 @@
-import { getClass, getMapStat } from '../data/metaIndex';
+import { getClass } from '../data/metaIndex';
 import type { MetaIndex } from '../data/metaIndex';
 import { normalizeName } from '../data/localization';
 import type { BrawlerClass } from '../data/brawlerProfile';
-import { TEAM_SLOTS, baseRateOf, counterDetail } from '../utils/draftEngine';
+import { TEAM_SLOTS } from '../utils/draftEngine';
 import type {
   EnemyStat,
   MatchRecord,
@@ -13,19 +13,16 @@ import type {
 import { objectiveKindOf } from './matchHistoryStore';
 
 /**
- * 局后技术复盘引擎（V2 精细化版，纯本地、无 IO、无随机）。
+ * 局后技术复盘引擎（纯本地、无 IO、无随机）。
  *
- * 三层结构不变：
- *   1. BP 难度（逆风 / 均势 / 优势）
- *   2. 场均表现（2:0 按 2 局、2:1 按 3 局归一化；只对录入了的项计分）
- *   3. 9 档国象式评级 + 高亮数据格
+ * 两层结构：
+ *   1. 场均表现（2:0 按 2 局、2:1 按 3 局归一化；只对录入了的项计分）
+ *   2. 9 档国象式评级 + 高亮数据格
  *
- * V2 相对 V1 的四点变化：
- *   - 评级从 6 档扩到 9 档（新增 great / book / miss），`book` 与 `miss` 是情境专属；
- *   - 评分按**英雄画像**差异化：奶妈、功能辅助、阵地坦、刺客、射手、默认输出各一套权重，
- *     新增英雄只要职业对得上就自动落到默认画像，不需要维护名单；
- *   - 承伤只对前排（阵地坦 / 刺客）计分，且门槛提高到实战量级，射手脆皮不再蹭「有效抗伤」；
- *   - 治疗扣除脱战自然回血：非奶妈场均 < 22000 的治疗不参与计分，避免人人「高额治疗续航」。
+ * 评分按**英雄画像**差异化：奶妈、功能辅助、阵地坦、刺客、射手、默认输出各一套权重，
+ * 新增英雄只要职业对得上就自动落到默认画像，不需要维护名单。
+ * 承伤只对前排（阵地坦 / 刺客）计分，且门槛提高到实战量级，射手脆皮不再蹭「有效抗伤」；
+ * 治疗扣除脱战自然回血：非奶妈场均 < 22000 的治疗不参与计分，避免人人「高额治疗续航」。
  */
 
 /* ------------------------------------------------------------------ *
@@ -43,9 +40,6 @@ export type ReviewGrade =
   | 'miss'
   | 'blunder';
 
-/** BP 难度分档 */
-export type BpContext = 'disadvantaged' | 'neutral' | 'advantaged';
-
 /** 阵营：我方 / 敌方（两边用同一套评分，只是局势镜像） */
 export type ReviewSide = 'ally' | 'enemy';
 
@@ -60,9 +54,6 @@ export const LEADER_METRICS: readonly MetricKey[] = [
   'damageTaken',
   'objective',
 ];
-
-/** 整局摘要标签 */
-export type ReviewTag = 'comeback' | 'throw' | 'allOnline' | 'carry' | 'shaky' | 'incomplete';
 
 /** 国象记谱符号（界面角标用；`book` 在界面里用书本图标，这里保留文本口径） */
 export const GRADE_SYMBOL: Record<ReviewGrade, string> = {
@@ -137,13 +128,6 @@ export interface PlayerReview {
   grade: ReviewGrade | null;
   /** 0~100 表现分；未评级为 null */
   score: number | null;
-  bpContext: BpContext;
-  /** 对位强度（百分点，正 = 优势），钳制在 ±25 */
-  edgePp: number;
-  /** 本图基准胜率（0~1）；该图没收录这名英雄时为 null */
-  mapWinRate: number | null;
-  /** 对「对面 3 人」的平均对位残差（百分点）；三层查表都没命中时为 null */
-  matchupDelta: number | null;
   /** 本局的模式专属指标类型（淘汰赛为 null） */
   objectiveKind: ObjectiveKind | null;
   metrics: ReviewMetrics | null;
@@ -167,7 +151,6 @@ export interface MatchReview {
   enemyReviews: PlayerReview[];
   /** 本局模式专属指标类型（界面渲染第 5 列用） */
   objectiveKind: ObjectiveKind | null;
-  tags: ReviewTag[];
 }
 
 /* ------------------------------------------------------------------ *
@@ -242,11 +225,6 @@ export function archetypeOf(idx: MetaIndex, brawlerId: number): BrawlerArchetype
 /* ------------------------------------------------------------------ *
  * 可调参数
  * ------------------------------------------------------------------ */
-
-/** 对位强度分档阈值（百分点）：|edge| ≥ 3 才认为有明确方向 */
-export const BP_EDGE_THRESHOLD_PP = 3;
-/** edge 的钳制范围：避免极端对位把加减分拉爆 */
-export const BP_EDGE_CAP_PP = 25;
 
 /**
  * 模式权重表。
@@ -353,9 +331,6 @@ const HEIST_CARRY_FLOOR = 58;
 /** 金库贡献大的人，死亡惩罚打折（换命是战术，不是送） */
 const HEIST_CARRY_DEATH_RELIEF = 0.6;
 
-/** 整局顺逆风判定：双方净 BP 优势差超过这个值才算真顺风 / 真逆风 */
-export const NET_BP_THRESHOLD_PP = 3;
-
 /** 单项领跑加分：每个领跑项 +2，最多 +5（承伤领跑不加分，只做金标） */
 const LEADER_BONUS = 2;
 const LEADER_BONUS_CAP = 5;
@@ -381,36 +356,13 @@ const round = (v: number, digits: number): number => {
 };
 
 /* ------------------------------------------------------------------ *
- * 第 1 层：BP 难度
+ * 第 1 层：场均表现
  * ------------------------------------------------------------------ */
 
 /** 比分 → 实际局数 */
 export function gamesOfScore(score: MatchScore): number {
   return score === '2:0' || score === '0:2' ? 2 : 3;
 }
-
-/**
- * 对位强度（百分点）= 本图基准胜率偏离 + 对敌方 3 人的平均残差。
- *
- * 基准胜率按「50% 为中性」折算成百分点，再叠加克制残差；任一项缺失就按 0 计，
- * 最后钳制在 ±25，避免一张极端地图 + 一条极端对位把系数拉到失真。
- */
-export function bpEdgeOf(mapWinRate: number | null, matchupDelta: number | null): number {
-  const base = mapWinRate === null ? 0 : (mapWinRate - 0.5) * 100;
-  const counter = matchupDelta === null ? 0 : matchupDelta;
-  return clamp(base + counter, -BP_EDGE_CAP_PP, BP_EDGE_CAP_PP);
-}
-
-/** 对位强度 → 三档 */
-export function bpContextOf(edgePp: number): BpContext {
-  if (edgePp <= -BP_EDGE_THRESHOLD_PP) return 'disadvantaged';
-  if (edgePp >= BP_EDGE_THRESHOLD_PP) return 'advantaged';
-  return 'neutral';
-}
-
-/* ------------------------------------------------------------------ *
- * 第 2 层：场均表现
- * ------------------------------------------------------------------ */
 
 /** 六项指标里只要有一项有值就参与评级 */
 export function hasAnyStat(stat: {
@@ -477,10 +429,6 @@ export interface PlayerEvalInput {
   result: 'win' | 'loss';
   score: MatchScore;
   mode: string;
-  /** 本图基准胜率（0~1），null = 该图没收录 */
-  mapWinRate: number | null;
-  /** 对敌方 3 人的平均残差（百分点），null = 无对位数据 */
-  matchupDelta: number | null;
 }
 
 /** 单个计分项：权重 + 0~100 分 */
@@ -510,18 +458,13 @@ function weightsOf(mode: string, archetype: BrawlerArchetype): WeightSet {
 /**
  * 单名英雄评级。
  *
- * 分数结构：`perf`（已录入项的加权归一化）→ 叠加 BP 难度 / 比分 / 👑 / 领跑修正 → 0~100。
- * 难度修正刻意做成**非对称**：
- *   - 逆风：赢局或打得好的部分才加分，打得差不再额外扣（本来就难）；
- *   - 顺风：输局或打得差才扣分，打得好不额外加（顺风打出来是本分）。
+ * 分数结构：`perf`（已录入项的加权归一化）→ 叠加比分 / 👑 / 领跑修正 → 0~100。
  */
 export function evaluatePlayer(input: PlayerEvalInput): PlayerReview {
   const { result, score, mode } = input;
   const archetype = input.archetype ?? archetypeFromClass(input.brawlerClass ?? 'DAMAGE');
   const objectiveKind = input.objectiveKind ?? null;
   const leaders = input.leaders ?? [];
-  const edgePp = bpEdgeOf(input.mapWinRate, input.matchupDelta);
-  const bpContext = bpContextOf(edgePp);
 
   const kills = input.stat.kills;
   const deaths = input.stat.deaths;
@@ -539,10 +482,6 @@ export function evaluatePlayer(input: PlayerEvalInput): PlayerReview {
     isSelf: input.isSelf,
     isStarPlayer: input.isStarPlayer,
     hasData,
-    bpContext,
-    edgePp: round(edgePp, 1),
-    mapWinRate: input.mapWinRate === null ? null : round(input.mapWinRate, 3),
-    matchupDelta: input.matchupDelta === null ? null : round(input.matchupDelta, 1),
     objectiveKind,
   };
 
@@ -683,13 +622,6 @@ export function evaluatePlayer(input: PlayerEvalInput): PlayerReview {
   }
 
   /* --- 修正项 --- */
-  const perfDelta = perf - 55;
-  let contextAdj = 0;
-  if (bpContext === 'disadvantaged') {
-    contextAdj = (result === 'win' ? 8 : 0) + clamp(perfDelta * 0.25, 0, 10);
-  } else if (bpContext === 'advantaged') {
-    contextAdj = (result === 'loss' ? -8 : 0) + clamp(perfDelta * 0.25, -12, 0);
-  }
   const outcomeAdj = SCORE_BONUS[score];
   const starAdj = input.isStarPlayer ? STAR_PLAYER_BONUS : 0;
 
@@ -703,7 +635,7 @@ export function evaluatePlayer(input: PlayerEvalInput): PlayerReview {
   );
 
   // 金库拆箱流的机制保底：贡献够了就不该被判欠佳
-  const rawScore = Math.round(clamp(perf + contextAdj + outcomeAdj + starAdj + leaderBonus, 0, 100));
+  const rawScore = Math.round(clamp(perf + outcomeAdj + starAdj + leaderBonus, 0, 100));
   const score100 = heistCarry ? Math.max(rawScore, HEIST_CARRY_FLOOR) : rawScore;
 
   const objectiveLeader = leaders.includes('objective') && objectivePerGame !== null;
@@ -714,7 +646,6 @@ export function evaluatePlayer(input: PlayerEvalInput): PlayerReview {
 
   const grade = gradeOf({
     score: score100,
-    context: bpContext,
     result,
     isStarPlayer: input.isStarPlayer,
     objectiveLeader,
@@ -755,12 +686,11 @@ function metricPresent(
 }
 
 /* ------------------------------------------------------------------ *
- * 第 3 层：评级映射（9 档）
+ * 第 2 层：评级映射（9 档）
  * ------------------------------------------------------------------ */
 
 export interface GradeContext {
   score: number;
-  context: BpContext;
   result: 'win' | 'loss';
   /** 是否 👑 最佳玩家 */
   isStarPlayer?: boolean;
@@ -782,34 +712,21 @@ const PANEL_OK_SHARE = 0.25;
  * 分数 + 情境 → 9 档。
  *
  * 判定顺序即优先级，几条**情境专属**的规则必须排在纯分数阈值之前：
- *   - `!!` 逆风赢（逆天改命）或断层统治（≥92 且 👑 / ≥95）；
- *   - `??` 全场断层（≤30）或优势对位输到崩（≤40）；
- *   - `×` 优势对位输了但没崩（白费好阵容），或机制拖后腿致败；
- *   - `!` 关键制胜（👑 且良好 / 非顺风局 ≥80 / 机制最高 + 赢）；
- *   - `📖` 顺风局按剧本赢下（中上稳健区间，无 carry 也无失误）。
+ *   - `!!` 断层统治（≥92 且 👑 / ≥95）；
+ *   - `??` 全场断层（≤30）；
+ *   - `×` 机制拖后腿致败；
+ *   - `!` 关键制胜（👑 且良好 / ≥80 / 机制最高 + 赢）；
+ *   - `📖` 赢局里按剧本稳稳拿下（中上稳健区间，无 carry 也无失误）。
  */
 export function gradeOf(input: GradeContext): ReviewGrade {
-  const {
-    score,
-    context,
-    result,
-    isStarPlayer,
-    objectiveLeader,
-    objectiveWeak,
-    kdRatio,
-    damageShare,
-  } = input;
+  const { score, result, isStarPlayer, objectiveLeader, objectiveWeak, kdRatio, damageShare } =
+    input;
 
   // 妙手
-  if (context === 'disadvantaged' && result === 'win' && score >= 70) return 'brilliant';
   if (score >= 92 && (isStarPlayer || score >= 95)) return 'brilliant';
 
-  // 败招：全场断层 / 顺风崩盘
+  // 败招：全场断层
   if (score <= 30) return 'blunder';
-  if (context === 'advantaged' && result === 'loss' && score <= 40) return 'blunder';
-
-  // 错失良机：白费好阵容（未到崩盘）
-  if (context === 'advantaged' && result === 'loss' && score <= 77) return 'miss';
 
   /**
    * 错失良机（机制拖后腿）：只有「面板真的还行」的人配这条。
@@ -820,7 +737,7 @@ export function gradeOf(input: GradeContext): ReviewGrade {
 
   // 好棋：关键制胜发挥
   if (isStarPlayer && score >= 78) return 'great';
-  if (context !== 'advantaged' && score >= 80) return 'great';
+  if (score >= 80) return 'great';
   // 机制最高 + 赢：加底分保护，且不能是「躺赢」（K/D 太低要靠分数本身兜住）
   if (
     objectiveLeader &&
@@ -831,15 +748,8 @@ export function gradeOf(input: GradeContext): ReviewGrade {
     return 'great';
   }
 
-  // 谱着：顺风局按剧本稳稳赢下（没有惊艳 carry，也没有明显失误）
-  if (
-    context === 'advantaged' &&
-    result === 'win' &&
-    score >= 55 &&
-    score < 78 &&
-    !isStarPlayer &&
-    !objectiveLeader
-  ) {
+  // 谱着：赢局里按剧本走完（分数中段，既没 carry 也没失误）
+  if (result === 'win' && score >= 55 && score < 70 && !isStarPlayer && !objectiveLeader) {
     return 'book';
   }
 
@@ -924,8 +834,8 @@ function computeLeaders(
 /**
  * 评估一方 3 人。
  *
- * 双方共用这一份实现：敌方只是把 `result` / `score` 取反、把对手换成我方 3 人，
- * 其余（BP 难度、场均归一化、占比、画像权重、评级映射）完全一致。
+ * 双方共用这一份实现：敌方只是把 `result` / `score` 取反，
+ * 其余（场均归一化、占比、画像权重、评级映射）完全一致。
  */
 function evaluateSide(
   idx: MetaIndex,
@@ -933,7 +843,6 @@ function evaluateSide(
   side: ReviewSide,
   picks: MatchRecord['allyPicks'],
   stats: SideStat[],
-  opponentIds: number[],
   sideResult: 'win' | 'loss',
   sideScore: MatchScore,
   leaders: Map<string, MetricKey[]>,
@@ -961,10 +870,6 @@ function evaluateSide(
         objectiveValue: null,
         isStarPlayer: false,
       } satisfies SideStat);
-    const mapStat = Number.isFinite(id) ? getMapStat(idx, record.mapId, id) : undefined;
-    const counter = Number.isFinite(id)
-      ? counterDetail(idx, record.mapId, record.mode, id, opponentIds)
-      : { avgDelta: 0, trustedCount: 0, details: [] };
 
     return evaluatePlayer({
       brawlerId: pick.brawlerId,
@@ -994,8 +899,6 @@ function evaluateSide(
       result: sideResult,
       score: sideScore,
       mode: record.mode,
-      mapWinRate: mapStat ? baseRateOf(mapStat) : null,
-      matchupDelta: counter.trustedCount > 0 ? counter.avgDelta : null,
     });
   });
 }
@@ -1013,7 +916,7 @@ function averageOf(reviews: PlayerReview[]): number | null {
  * 只有完赛对局参与评级；待补录直接返回 `eligible: false`（界面对它只开编辑抽屉）。
  * 队内占比要求「本方 3 人击杀与伤害都录入且总量 > 0」，两边各自独立判断。
  *
- * 敌方视角完全镜像：我方 win → 敌方 loss，2:0 → 0:2，对位对象换成我方 3 人。
+ * 敌方视角完全镜像：我方 win → 敌方 loss，2:0 → 0:2。
  * 旧记录没有敌方战绩时，敌方 3 人按「未录入」处理，不影响我方评级。
  */
 export function reviewMatch(idx: MetaIndex, record: MatchRecord): MatchReview {
@@ -1029,16 +932,12 @@ export function reviewMatch(idx: MetaIndex, record: MatchRecord): MatchReview {
       allyReviews: [],
       enemyReviews: [],
       objectiveKind: objectiveKindOf(record.mode),
-      tags: [],
     };
   }
 
   const result = record.result as 'win' | 'loss';
   const score = record.score;
   const objectiveKind = objectiveKindOf(record.mode);
-  const idsOf = (picks: MatchRecord['allyPicks']): number[] =>
-    picks.map((pick) => Number(pick.brawlerId)).filter((id) => Number.isFinite(id));
-
   const enemyStats = (record.enemyStats ?? []) as EnemyStat[];
 
   // 全场最高项要先算：加分与高光都依赖它，而它只跟原始数值有关
@@ -1059,7 +958,6 @@ export function reviewMatch(idx: MetaIndex, record: MatchRecord): MatchReview {
     'ally',
     record.allyPicks,
     record.allyStats,
-    idsOf(record.enemyPicks),
     result,
     score,
     leaders,
@@ -1072,7 +970,6 @@ export function reviewMatch(idx: MetaIndex, record: MatchRecord): MatchReview {
     'enemy',
     record.enemyPicks,
     enemyStats,
-    idsOf(record.allyPicks),
     flipResult(result),
     flipScore(score),
     leaders,
@@ -1089,72 +986,5 @@ export function reviewMatch(idx: MetaIndex, record: MatchRecord): MatchReview {
     allyReviews,
     enemyReviews,
     objectiveKind,
-    tags: tagsOf(allyReviews, result, netBpEdgeOf(allyReviews, enemyReviews)),
   };
-}
-
-/** 一方平均 BP 优势（百分点）；空数组按 0 处理 */
-function avgEdgeOf(reviews: PlayerReview[]): number {
-  if (reviews.length === 0) return 0;
-  return reviews.reduce((sum, p) => sum + p.edgePp, 0) / reviews.length;
-}
-
-/**
- * 整局净 BP 优势 = 我方平均 edge − 敌方平均 edge。
- *
- * 用它判顺逆风，而不是看「某个人是否优势对位」：双方各有一个优势对位时，
- * 这局其实是均势 BP，不该被记成「顺风翻车」。
- */
-export function netBpEdgeOf(allyReviews: PlayerReview[], enemyReviews: PlayerReview[]): number {
-  return avgEdgeOf(allyReviews) - avgEdgeOf(enemyReviews);
-}
-
-/** 整局摘要标签：按「逆风翻盘 / 顺风翻车 / 一己之力 / 全员在线 / 状态低迷 / 数据不全」排优先级 */
-export function tagsOf(
-  players: PlayerReview[],
-  result: 'win' | 'loss',
-  netEdgePp = 0,
-): ReviewTag[] {
-  const tags: ReviewTag[] = [];
-  const rated = players.filter((p) => p.grade !== null);
-  const grades = rated.map((p) => p.grade as ReviewGrade);
-  const solid: ReviewGrade[] = ['brilliant', 'great', 'best', 'good', 'book'];
-  const weak: ReviewGrade[] = ['inaccuracy', 'mistake', 'miss', 'blunder'];
-
-  // 只有整局真的逆风（净差 ≤ -3pp）才算翻盘；单个人逆风不作数
-  if (
-    result === 'win' &&
-    netEdgePp <= -NET_BP_THRESHOLD_PP &&
-    players.some(
-      (p) => p.bpContext === 'disadvantaged' && (p.grade === 'brilliant' || p.grade === 'great'),
-    )
-  ) {
-    tags.push('comeback');
-  }
-  // 只有整局真的顺风（净差 ≥ 3pp）才算翻车；双方各有优势对位时是均势，不记
-  if (
-    result === 'loss' &&
-    netEdgePp >= NET_BP_THRESHOLD_PP &&
-    players.some(
-      (p) => p.bpContext === 'advantaged' && (p.grade === 'miss' || p.grade === 'blunder'),
-    )
-  ) {
-    tags.push('throw');
-  }
-  if (grades.includes('brilliant') || players.some((p) => p.isStarPlayer && p.grade === 'great')) {
-    tags.push('carry');
-  }
-  if (
-    players.length === TEAM_SLOTS &&
-    grades.length === TEAM_SLOTS &&
-    grades.every((g) => solid.includes(g))
-  ) {
-    tags.push('allOnline');
-  }
-  if (result === 'loss' && rated.length > 0 && grades.every((g) => weak.includes(g))) {
-    tags.push('shaky');
-  }
-  if (players.some((p) => !p.hasData)) tags.push('incomplete');
-
-  return tags;
 }

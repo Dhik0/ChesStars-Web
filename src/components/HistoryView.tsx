@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BarChart3, Crown, History as HistoryIcon, Pencil, Swords, Trash2 } from 'lucide-react';
+import { BarChart3, Crown, History as HistoryIcon, Pencil, Trash2 } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { summarizeHistory, type MatchRecord } from '../services/matchHistoryStore';
 import { unlockSfx } from '../services/reviewSfx';
@@ -17,8 +17,6 @@ interface HistoryViewProps {
   /** 打开局后复盘（pending 对局由 App 改成打开编辑抽屉 + 提示） */
   onReview: (record: MatchRecord) => void;
   onDelete: (id: string) => void;
-  /** 空状态引导：切回 BP 助手 */
-  onGoDraft: () => void;
 }
 
 /** 时间只到分钟：战绩列表不需要秒，长串反而挤掉地图名 */
@@ -273,7 +271,6 @@ export default function HistoryView({
   onEdit,
   onReview,
   onDelete,
-  onGoDraft,
 }: HistoryViewProps) {
   const { t } = useTranslation();
   const summary = summarizeHistory(records);
@@ -283,14 +280,7 @@ export default function HistoryView({
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-8">
         {/* 横屏时内容区限宽居中，大标题跟着一起收，避免标题贴在屏幕最左 */}
         <div className="mx-auto flex w-full max-w-[640px] flex-col">
-          <PageTitle
-            title={t('history.title')}
-            trailing={
-              <span className="shrink-0 pb-1 text-[13px] tabular-nums text-muted">
-                {t('history.count', { n: summary.total })}
-              </span>
-            }
-          />
+          <PageTitle title={t('history.title')} />
           <div className="px-4">
           {/* 概览条 */}
           <div className="card grid grid-cols-3 gap-1.5 px-4 py-4">
@@ -320,17 +310,6 @@ export default function HistoryView({
             <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
               <HistoryIcon size={22} className="text-faint" />
               <p className="text-[13px] font-semibold text-body">{t('history.emptyTitle')}</p>
-              <p className="max-w-[300px] text-[11px] leading-relaxed text-subtle">
-                {t('history.emptyDesc')}
-              </p>
-              <button
-                type="button"
-                onClick={onGoDraft}
-                className="bg-accent text-accent-on mt-1 flex h-11 items-center gap-1.5 rounded-[16px] px-4 text-[13px] font-semibold transition-opacity active:opacity-80"
-              >
-                <Swords size={13} />
-                {t('history.emptyAction')}
-              </button>
             </div>
           ) : (
             <div className="mt-2 flex flex-col gap-1.5">

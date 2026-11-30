@@ -178,6 +178,9 @@
     --radius-card: 18px;
     --radius-card-lg: 28px;
 
+    /* 底栏总高（68px 栏体 + 底部安全区）：关于页底部延伸与内容留白共用这一个值 */
+    --nav-h: calc(68px + env(safe-area-inset-bottom, 0px));
+
     /* 自定义色的透明度：预设色固定 1，调色盘可把它降到 0 */
     --accent-alpha: 1;
     --accent-rgb: var(--c-brand);
@@ -405,14 +408,30 @@
   #root {
     height: 100%;
     margin: 0;
+    /*
+     * 全局字体栈 = 设备原生系统字体。system-ui 放在最前，Android WebView 才会
+     * 完整遵循用户在系统设置里选的默认字体（MiSans / Roboto / Noto Sans）；
+     * 一旦在 system-ui 之前塞进具体中文字体名，用户的选择就被顶掉了。
+     * 与 tailwind.config.js 的 `fontFamily.sans` 必须保持一致。
+     */
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     background-color: var(--app-bg);
     color: rgb(var(--c-body));
     -webkit-font-smoothing: antialiased;
+    /*
+     * 横向绝不产生滚动容器。子页入场 / 侧滑全程是离屏 translateX，
+     * 浏览器一旦据此产生 scrollLeft，整个面板就会整体左移、右侧露出底衬。
+     * `clip` 不建立滚动容器（scrollLeft 恒为 0），`hidden` 给老内核兜底。
+     */
+    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   body {
     /* 小窗场景彻底禁止页面级横向滚动与橡皮筋 */
     overflow: hidden;
+    overflow-x: hidden;
+    overflow-x: clip;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
     -webkit-font-smoothing: antialiased;
@@ -767,7 +786,7 @@
     z-index: 30;
     box-sizing: border-box;
     flex-shrink: 0;
-    height: calc(68px + env(safe-area-inset-bottom, 0px));
+    height: var(--nav-h);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background-color: var(--m3-surface-container);
   }
@@ -898,8 +917,8 @@
   }
 
   /*
-   * 调色盘：棋盘格预览底 + 透明度滑块。
-   * 棋盘格只用两种中性灰平铺，不加渐变/高光；滑块轨道跟随当前色由透明到实心。
+   * 调色盘：棋盘格预览底。
+   * 只用两种中性灰平铺，不加渐变/高光；透明度滑块改由 M3ExpressiveSlider 绘制。
    */
   .theme-alpha-checker {
     background-image:
@@ -915,50 +934,7 @@
       -6px 0;
     background-color: rgb(var(--c-card));
   }
-  .theme-alpha-range {
-    appearance: none;
-    -webkit-appearance: none;
-    background: transparent;
-    /* 拖滑块时不让父级抽屉/页面跟着滚 */
-    touch-action: none;
-  }
-  .theme-alpha-range::-webkit-slider-runnable-track {
-    height: 16px;
-    border-radius: 9999px;
-    border: 1px solid var(--c-line-strong);
-    background-image: linear-gradient(
-      to right,
-      rgb(var(--range-color) / 0) 0%,
-      rgb(var(--range-color) / 1) 100%
-    );
-  }
-  .theme-alpha-range::-moz-range-track {
-    height: 16px;
-    border-radius: 9999px;
-    border: 1px solid var(--c-line-strong);
-    background-image: linear-gradient(
-      to right,
-      rgb(var(--range-color) / 0) 0%,
-      rgb(var(--range-color) / 1) 100%
-    );
-  }
-  .theme-alpha-range::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 24px;
-    height: 24px;
-    margin-top: -5px;
-    border-radius: 9999px;
-    border: 3px solid var(--c-card);
-    background: var(--c-fg);
-    box-shadow: none;
-  }
-  .theme-alpha-range::-moz-range-thumb {
-    width: 24px;
-    height: 24px;
-    border-radius: 9999px;
-    border: 3px solid var(--c-card);
-    background: var(--c-fg);
-  }
+
   .theme-swatch {
     transition: transform 140ms ease;
   }
@@ -1007,6 +983,19 @@
   .about-main-tab .page-veil {
     display: none;
   }
+  /*
+   * 关于主界面是 edge-to-edge：页面底板一直画到屏幕最底端，内容层也压到底栏下方。
+   * 底栏若仍铺 surface-container，会在栏上沿留下一道比底板亮一档的横向分界，
+   * 所以这里让它直接吃页面底板色——仍是不透明实色（滚动内容不会从图标底下透出来），
+   * 只是与页面接成一片，没有硬边。其他 Tab 的 Tonal 分层保持不变。
+   */
+  .about-main-tab .m3-nav {
+    background-color: var(--app-bg);
+  }
+  /* 新版本红点的描边圈原本用来跟 surface-container 分离，跟着换回底板色 */
+  .about-main-tab .m3-nav-dot {
+    box-shadow: 0 0 0 2px var(--app-bg);
+  }
 
   /* 触顶下拉时，前景与光晕一起拉伸；松手遵循 M3 Emphasized 曲线回弹。 */
   .about-pull-layer {
@@ -1017,14 +1006,20 @@
     transition: none;
   }
 
-  /* Canvas 插值负责柔焦；蒙版仅负责下沿向当前底板退场。 */
+  /*
+   * 氛围光：外层铺满整页（含底栏与手势条下方），只负责定位与整体淡出；
+   * 真正绘制的是里面 74dvh 的 canvas。蒙版挂在 canvas 上、按它自己的高度算百分比，
+   * 所以下沿退场位置与层高无关——把外层拉到屏幕底部不会把流光拉长或压扁。
+   */
   .about-hero-glow {
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
-    mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
     /* 当自定义属性返回 color-mix() 表达式时，从这个实色属性读取浏览器解析后的 sRGB。 */
     color: var(--m3-primary);
   }
-  [data-theme='light'] .about-hero-glow {
+  .about-hero-glow-canvas {
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 100%);
+  }
+  [data-theme='light'] .about-hero-glow-canvas {
     -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 42%, transparent 96%);
     mask-image: linear-gradient(to bottom, #000 0%, #000 42%, transparent 96%);
   }
@@ -1090,10 +1085,49 @@
     letter-spacing: -0.02em;
     color: rgb(var(--c-fg));
   }
+  /*
+   * 子页层级容器：直接锚定视口（position: fixed），不依赖可能发生横向滚动的
+   * 父级流式布局，侧滑 / 退场时子页与屏幕边缘严格对齐。
+   * 桌面端与外壳同样限宽 440px 居中；手机横屏双栏仍占满整屏（与 shell 判定一致）。
+   * 子页入场与侧滑都从 translateX(100%) 起步，这段离屏位移必须**就地**裁掉，
+   * 否则会撑大外层壳的可滚动宽度，只要 scrollLeft 被改动一次，底层页面就整体左移贴边。
+   * `clip` 不产生滚动容器，scrollLeft 恒为 0；`hidden` 给老内核兜底。
+   */
+  .subpage-layer {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    margin-inline: auto;
+    overflow: hidden;
+    overflow: clip;
+  }
+  @media (min-width: 640px) {
+    .subpage-layer {
+      max-width: 440px;
+    }
+  }
+  @media (orientation: landscape) and (min-width: 520px) and (max-width: 899.98px) {
+    .subpage-layer {
+      max-width: none;
+    }
+  }
   /* 子页打开时底层主界面微微左移（压暗由子页自带的遮罩负责） */
   .settings-underlay {
     transform: translate3d(-22px, 0, 0);
     transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  /*
+   * 二级子页的「卡片面」：预测性返回时整块子页要缩成一张浮起的卡片。
+   *
+   * 静态值只放两条，其余全部由 useSwipeBack 按手势进度写内联：
+   *   - `overflow: hidden` 让 28px 圆角真的裁得动内部内容，卡片才有厚度；
+   *     写在类里而不是手势开始时补，避免边缘锁定那一刻触发一次布局。
+   *   - `transform-origin` 锁左中：缩放时上下沿先收、左右跟手，
+   *     露出底层那一层，才有「卡片被剥离」而不是「整体缩小」的观感。
+   */
+  .subpage-surface {
+    overflow: hidden;
+    transform-origin: 0 50%;
   }
 }
 
@@ -1141,6 +1175,20 @@
    */
   :root:not([data-monet='on']) .list-trailing .text-accent {
     color: var(--list-icon-fg);
+  }
+}
+
+@layer utilities {
+  /*
+   * 一级 Tab 的跟手滑动容器。
+   *
+   * `pan-y` 把纵向滚动留给浏览器、把横向手势整体交给 JS：不这么写的话
+   * WebView 会在手指横移的瞬间接管 touchmove 并抛 touchcancel，1:1 跟手会断在半路。
+   * 跟手位移与松手过渡都由 JS 直接写 style（见 App.tsx 的 useMainTabSwipe），
+   * 所以这里不需要任何 transition 类。
+   */
+  .tab-swipe-pane {
+    touch-action: pan-y;
   }
 }
 
@@ -1245,6 +1293,13 @@
 /* 关于页前景卡片必须完全不透明，确保掠过 Hero 时文字与图标被干净遮住。 */
 .about-foreground .m3-item {
   background-color: var(--card-bg);
+}
+/*
+ * 关于页内容区底部留白：容器已延伸到屏幕最底端，滚动内容得自己让出
+ * 底栏 + 安全区的高度，最后一张卡片才能完整滚到导航栏上方。
+ */
+.about-foreground {
+  padding-bottom: calc(var(--nav-h) + 32px);
 }
 /* 首末项按「在组里的真实位置」收 20px 圆角，中间项保持 4px */
 .m3-group > .m3-item:first-child {
@@ -1690,6 +1745,13 @@
   .m3-switch,
   .m3-switch-thumb,
   .m3-switch-icon {
+    transition: none !important;
+  }
+  /*
+   * 预测性返回的过渡由 useSwipeBack 直接写内联样式，媒体查询只能靠 !important
+   * 压掉：关掉过渡后子页直接落位，不再缩放任一帧。
+   */
+  .subpage-surface {
     transition: none !important;
   }
 }

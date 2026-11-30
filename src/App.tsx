@@ -1,8 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type TouchEvent as ReactTouchEvent,
+} from 'react';
 import { App as NativeApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { StatusBar } from '@capacitor/status-bar';
 import { Ban as EmptyBanIcon, ClipboardCheck, Flame, Loader2, RefreshCw, Save, Swords } from 'lucide-react';
-import AboutView, { AboutSubpage } from './components/AboutView';
+import AboutView, { AboutSubpage, type AboutPage } from './components/AboutView';
 import BottomNav, { MAIN_TABS, type MainTab } from './components/BottomNav';
 import BrawlerDetail from './components/BrawlerDetail';
 import BrawlerTile from './components/BrawlerTile';
@@ -43,6 +53,7 @@ import {
   isVersionIgnored,
   type UpdateInfo,
 } from './services/updateChecker';
+import { themeStore } from './services/themeStore';
 import { checkWebUpdate, type UpdateCheckOutcome } from './services/webUpdate';
 import {
   EMPTY_BAN,
@@ -64,9 +75,10 @@ import { raritySectionStyle, recommendHeadOf, themeAccent } from './utils/displa
 import { backGuardCount, runTopBackGuard } from './utils/backGuards';
 import { decideBack, type BackLayer, type BackState } from './utils/backNavigation';
 import { useBlockedBrawlers } from './utils/blockedBrawlers';
+import { syncNativeStatusBar } from './utils/nativeStatusBar';
 import { openExternal } from './utils/openExternal';
 import { TOP_PICK_COUNT, buildBrawlerPool, rankMap } from './utils/pool';
-import { useSwipePager, type SwipeDirection } from './utils/swipeNav';
+import { hasHorizontalScroller, isEdgeTouch, type SwipeDirection } from './utils/swipeNav';
 import { useTheme } from './utils/useTheme';
 import { useViewport } from './utils/useViewport';
 
@@ -128,6 +140,316 @@ function ClassChip({
   );
 }
 
+/* ---------------- 一级 Tab 横滑：1:1 跟手 + 轻扫切页 ----------------
+ *
+ * 参数集中在这里，因为这一层要同时满足两个互相拉扯的诉求：
+ *   - 灵敏：拇指划出的弧线一开始就带纵向分量，死区大一点、角度严一点就会被
+ *     当成「在滚列表」直接吞掉，用户感觉是「滑不动」；
+ *   - 不误触：竖向滚动、横向标签栏、滑块拖动都不能顺手翻页。
+ * 所以死区压到 8px、横向只要比纵向多 10% 就锁定；反向判据（判成竖向）同样要求
+ * 纵向明显占优，避免斜着划一下就在半路提前作废。
+ */
+
+/** 方向锁定死区：8～10px 区间取最灵敏的下限 */
+const TAB_AXIS_LOCK_PX = 8;
+/** 横向位移比纵向多出 10% 即锁定为横向手势 */
+const TAB_AXIS_RATIO = 1.1;
+/** 竖向位移要过死区的 1.5 倍且明显占优，才判定为「在滚列表」 */
+const TAB_VERTICAL_ESCAPE_PX = TAB_AXIS_LOCK_PX * 1.5;
+/** 松手提交的位移阈值：屏宽的 25% */
+const TAB_COMMIT_RATIO = 0.25;
+/** 轻扫（flick）：位移过 24px 且速度够快就立即切页，不必拖过半屏 */
+const TAB_FLICK_MIN_PX = 24;
+const TAB_FLICK_VELOCITY = 0.35;
+/** 速度取样：最近 100ms 的窗口；停手超过 90ms 再松手按「拖」处理 */
+const TAB_VELOCITY_WINDOW_MS = 100;
+const TAB_VELOCITY_IDLE_MS = 90;
+const TAB_VELOCITY_MIN_SPAN_MS = 16;
+/** 首尾边界的阻尼：拉得越远越沉，最多露出 56px */
+const TAB_EDGE_DAMPING = 0.32;
+const TAB_EDGE_MAX_PX = 56;
+/** 松手后的过渡：切页 190ms、回弹 200ms，共用一条 Emphasized 曲线 */
+const TAB_COMMIT_MS = 190;
+const TAB_SNAP_BACK_MS = 200;
+const TAB_SETTLE_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+interface TabSwipeSample {
+  /** performance.now() 时间戳（ms） */
+  t: number;
+  /** 手指横坐标 */
+  x: number;
+}
+
+interface TabSwipeGesture {
+  /** 被平移的页面容器（切 Tab 时会整块重挂，所以只在本次手势内引用） */
+  el: HTMLElement;
+  startX: number;
+  startY: number;
+  startedAt: number;
+  samples: TabSwipeSample[];
+  /** 页面容器自身的宽度：桌面端是居中的 440px 面板，不是窗口宽度 */
+  width: number;
+  /** 起手时的 Tab 下标：退场落位前用它确认这期间没人切过页 */
+  startIndex: number;
+  /** 该方向还有没有相邻 Tab：没有就改成阻尼位移 */
+  canNext: boolean;
+  canPrev: boolean;
+  horizontal: boolean;
+  dead: boolean;
+}
+
+/** 系统开了「减少动态效果」时不做位移过渡，直接落位 */
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * 落点是不是输入控件 / 可编辑区。
+ *
+ * 滑块靠横向拖动改值，父级再按横向手势算位移就会边拖边滑页，所以在手势入口统一
+ * 跳过——比逐个控件 stopPropagation 更稳（M3ExpressiveSlider 内部那条也保留）。
+ */
+function isFormField(target: EventTarget | null): boolean {
+  if (typeof Element === 'undefined' || !(target instanceof Element)) return false;
+  if (target.closest('input, textarea, select')) return true;
+  const editable = target.closest('[contenteditable]');
+  return editable !== null && editable.getAttribute('contenteditable') !== 'false';
+}
+
+/** 跟手位移：中间页 1:1 贴手，首尾页改成阻尼（拉得动但越拉越沉，松手回弹） */
+function tabFollowOffset(dx: number, gesture: TabSwipeGesture): number {
+  const clamped = Math.max(-gesture.width, Math.min(gesture.width, dx));
+  const blocked = clamped < 0 ? !gesture.canNext : clamped > 0 ? !gesture.canPrev : false;
+  if (!blocked) return clamped;
+  const damped = Math.min(TAB_EDGE_MAX_PX, Math.abs(clamped) * TAB_EDGE_DAMPING);
+  return clamped < 0 ? -damped : damped;
+}
+
+/**
+ * 松手瞬间的横向速度（px/ms）。
+ *
+ * 取最近 100ms 的取样窗口，而不是整段平均：慢慢拖到一半再甩一下，平均值会被
+ * 前面的慢速拖累，用户会觉得「甩了却不走」。反过来，手指停住超过 90ms 再松手
+ * 一律按 0 算——那是「拖到位再放开」，不该被当成轻扫。
+ */
+function tabSwipeVelocity(
+  samples: TabSwipeSample[],
+  endX: number,
+  now: number,
+  duration: number,
+): number {
+  const lastMove = samples[samples.length - 1];
+  const first = samples[0];
+  if (!lastMove || !first) return 0;
+  if (now - lastMove.t > TAB_VELOCITY_IDLE_MS) return 0;
+  const anchor = samples.find((s) => s.t >= now - TAB_VELOCITY_WINDOW_MS) ?? lastMove;
+  const span = now - anchor.t;
+  if (span >= TAB_VELOCITY_MIN_SPAN_MS) return (endX - anchor.x) / span;
+  return duration > 0 ? (endX - first.x) / duration : 0;
+}
+
+/**
+ * 松手判定：位移过屏宽 25%，或「够长 + 够快」的轻扫，都算切页。
+ * 该方向没有相邻 Tab 时一律不切（页面自己回弹）。
+ */
+function decideTabSwipe(
+  dx: number,
+  velocity: number,
+  width: number,
+  canNext: boolean,
+  canPrev: boolean,
+): SwipeDirection | null {
+  if (dx === 0) return null;
+  const direction: SwipeDirection = dx < 0 ? 'next' : 'prev';
+  if (direction === 'next' ? !canNext : !canPrev) return null;
+  if (Math.abs(dx) >= width * TAB_COMMIT_RATIO) return direction;
+  // 速度方向要和位移同向：先甩一下再往回带不算轻扫
+  if (Math.abs(dx) >= TAB_FLICK_MIN_PX && velocity * Math.sign(dx) >= TAB_FLICK_VELOCITY) {
+    return direction;
+  }
+  return null;
+}
+
+/**
+ * 一级 Tab 横滑：手指拖多少，页面就动多少（1:1 跟手），松手按位移或速度决定切页。
+ *
+ * 位移直接写 `element.style.transform`，**不走 state**：每次 touchmove 都让整棵
+ * App 重渲染的话，BP 页那一百多个英雄格子会明显掉帧。
+ *
+ * 只有真正切页时才回调 `onCommit`，由调用方改 tab；这里不碰任何业务状态。
+ */
+function useMainTabSwipe({
+  enabled,
+  index,
+  count,
+  onCommit,
+}: {
+  enabled: boolean;
+  index: number;
+  count: number;
+  onCommit: (direction: SwipeDirection) => void;
+}) {
+  const gesture = useRef<TabSwipeGesture | null>(null);
+  const timer = useRef<number | null>(null);
+  /** 切页退场进行中：这段时间内的新触摸一律忽略，否则会把已经滑出去的页面拽回来 */
+  const committing = useRef(false);
+  /** 当前 Tab 下标的最新值：退场定时器里要用它确认这期间没人切过页 */
+  const indexRef = useRef(index);
+  indexRef.current = index;
+  const commitRef = useRef(onCommit);
+  commitRef.current = onCommit;
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const clearTimer = (): void => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  };
+
+  /**
+   * 清掉跟手残留：transform / transition / will-change 一并还原。
+   * 刻意不动 `animation`——入场动画被手势打断后已经设成 none，
+   * 还原它会让同一次挂载里的入场动画重播一遍（页面又滑 26px）。
+   */
+  const resetStyle = (el: HTMLElement): void => {
+    el.style.transition = '';
+    el.style.transform = '';
+    el.style.willChange = '';
+  };
+
+  /** 回弹：从当前位移滑回 0，动画走完再清内联样式 */
+  const snapBack = (el: HTMLElement): void => {
+    const ms = prefersReducedMotion() ? 0 : TAB_SNAP_BACK_MS;
+    el.style.transition = `transform ${ms}ms ${TAB_SETTLE_EASE}`;
+    el.style.transform = 'translate3d(0, 0, 0)';
+    clearTimer();
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      resetStyle(el);
+    }, ms);
+  };
+
+  /** 提交切页：当前页整块推出屏幕，落位后再换 Tab（新页从对侧推入） */
+  const commit = (g: TabSwipeGesture, direction: SwipeDirection): void => {
+    const ms = prefersReducedMotion() ? 0 : TAB_COMMIT_MS;
+    committing.current = true;
+    g.el.style.transition = `transform ${ms}ms ${TAB_SETTLE_EASE}`;
+    g.el.style.transform = `translate3d(${direction === 'next' ? -g.width : g.width}px, 0, 0)`;
+    clearTimer();
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      committing.current = false;
+      resetStyle(g.el);
+      // 这 190ms 里用户可能已经点底栏换了页：那就不再重复切一次
+      if (indexRef.current === g.startIndex) commitRef.current(direction);
+    }, ms);
+  };
+
+  return {
+    onTouchStart(event: ReactTouchEvent<HTMLElement>) {
+      gesture.current = null;
+      if (committing.current) return;
+      if (timer.current !== null) {
+        // 上一次回弹还没走完就被重新按住：直接落位，免得新位移从旧角度起步
+        clearTimer();
+        resetStyle(event.currentTarget);
+      }
+      if (!enabled || event.touches.length !== 1) return;
+
+      const touch = event.touches[0];
+      if (!touch) return;
+      // 屏幕左右边缘是安卓全面屏的侧滑返回手势区，别在这里抢
+      if (isEdgeTouch(touch.clientX, window.innerWidth)) return;
+      if (isFormField(event.target)) return;
+      // 落点落在可横向滚动的子容器里（标签栏、横向卡片、表格）：让控件自己滚
+      if (hasHorizontalScroller(event.target, event.currentTarget)) return;
+
+      const el = event.currentTarget;
+      const now = performance.now();
+      gesture.current = {
+        el,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startedAt: now,
+        samples: [{ t: now, x: touch.clientX }],
+        width: el.clientWidth || window.innerWidth,
+        startIndex: index,
+        canNext: index < count - 1,
+        canPrev: index > 0,
+        horizontal: false,
+        dead: false,
+      };
+    },
+
+    onTouchMove(event: ReactTouchEvent<HTMLElement>) {
+      const g = gesture.current;
+      if (!g || g.dead) return;
+      const touch = event.touches[0];
+      if (!touch) return;
+
+      const dx = touch.clientX - g.startX;
+      const dy = touch.clientY - g.startY;
+
+      if (!g.horizontal) {
+        if (Math.abs(dx) > TAB_AXIS_LOCK_PX && Math.abs(dx) > Math.abs(dy) * TAB_AXIS_RATIO) {
+          g.horizontal = true;
+          // 入场动画可能还在跑：先停掉，否则动画的 transform 会盖住跟手位移
+          g.el.style.animation = 'none';
+          g.el.style.willChange = 'transform';
+        } else if (
+          Math.abs(dy) > TAB_VERTICAL_ESCAPE_PX &&
+          Math.abs(dy) > Math.abs(dx) * TAB_AXIS_RATIO
+        ) {
+          // 竖向明显占优：这一下是滚列表，交回浏览器原生滚动
+          g.dead = true;
+          return;
+        } else {
+          // 还没分出方向：继续等，不动任何样式（点一下 / 斜着起手都不会抖）
+          return;
+        }
+      }
+
+      const now = performance.now();
+      g.samples.push({ t: now, x: touch.clientX });
+      if (g.samples.length > 12) g.samples.shift();
+
+      g.el.style.transition = 'none';
+      g.el.style.transform = `translate3d(${tabFollowOffset(dx, g)}px, 0, 0)`;
+    },
+
+    onTouchEnd(event: ReactTouchEvent<HTMLElement>) {
+      const g = gesture.current;
+      gesture.current = null;
+      if (!g || g.dead) return;
+      // 没锁定过横向手势（只是点了一下 / 竖向滑动）：全程没动过样式，无需回弹
+      if (!g.horizontal) return;
+
+      const touch = event.changedTouches[0];
+      const now = performance.now();
+      const endX = touch ? touch.clientX : g.samples[g.samples.length - 1]!.x;
+      const dx = endX - g.startX;
+      const velocity = tabSwipeVelocity(g.samples, endX, now, now - g.startedAt);
+      const direction = decideTabSwipe(dx, velocity, g.width, g.canNext, g.canPrev);
+      if (direction) commit(g, direction);
+      else snapBack(g.el);
+    },
+
+    onTouchCancel() {
+      const g = gesture.current;
+      gesture.current = null;
+      if (g && g.horizontal && !g.dead) snapBack(g.el);
+    },
+  };
+}
+
 export default function App() {
   const { t, brawler, tier } = useTranslation();
   /** 生效主题：稀有度色块在浅色主题下要按深一档的色相渲染 */
@@ -150,10 +472,18 @@ export default function App() {
   const screenTimerRef = useRef<number | null>(null);
   /** 设置二级子页的退场入口（返回键 / Escape 也要先播动画再卸载） */
   const settingsSubpageRef = useRef<{ requestClose: () => void } | null>(null);
-  /** 「设置」页推入的二级子页（null = 停在设置主界面） */
-  const [settingsPage, setSettingsPage] = useState<SettingsPage | null>(null);
+  /** 「设置」页推入的子页栈：末尾 = 最顶层（空数组 = 停在设置主界面） */
+  const [settingsStack, setSettingsStack] = useState<SettingsPage[]>([]);
+  /**
+   * 栈顶子页是否已开始退场。
+   * 一开退场就把底层主界面的左移偏移收回去——那时子页还整屏盖着，
+   * 位移看不见；等子页滑走时露出来的就是完整居中的设置主页。
+   */
+  const [settingsClosing, setSettingsClosing] = useState(false);
+  /** 当前最顶层子页；null = 停在设置主界面 */
+  const settingsPage = settingsStack.length > 0 ? settingsStack[settingsStack.length - 1]! : null;
   /** 「关于」页推入的二级子页（null = 停在关于主界面） */
-  const [aboutPage, setAboutPage] = useState<'credits' | null>(null);
+  const [aboutPage, setAboutPage] = useState<AboutPage | null>(null);
   /** 关于二级子页的退场入口（返回键 / Escape 也要先播动画再卸载） */
   const aboutSubpageRef = useRef<{ requestClose: () => void } | null>(null);
   /** 锚定在「语言」行附近的悬浮选单 */
@@ -186,6 +516,23 @@ export default function App() {
   const [webVersion, setWebVersion] = useState<string | null>(null);
   /** 网页端：Service Worker 已装好新构建，等用户点「立即更新」 */
   const [swReady, setSwReady] = useState(false);
+
+  const aboutEdgeToEdge = tab === 'about' && aboutPage === null && snap !== null && !error;
+  useLayoutEffect(() => {
+    if (!aboutEdgeToEdge || Capacitor.getPlatform() !== 'android') return;
+
+    const overlayStatusBar = () => {
+      void StatusBar.setOverlaysWebView({ overlay: true }).catch(() => undefined);
+    };
+    overlayStatusBar();
+    // 全局主题同步会重涂原生状态栏；关于主界面随后恢复透明，保留主题的图标明暗。
+    const unsubscribe = themeStore.subscribe(overlayStatusBar);
+    return () => {
+      unsubscribe();
+      void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => undefined);
+      syncNativeStatusBar(themeStore.getState().resolved);
+    };
+  }, [aboutEdgeToEdge]);
 
   /** 底部轻提示（目前只有「再滑一次退出应用」用它），非阻塞、自动消失 */
   const [toast, setToast] = useState<string | null>(null);
@@ -329,22 +676,59 @@ export default function App() {
     [toggleBlocked],
   );
 
+  /* ---------------- 设置子页栈 ----------------
+   * 「设置 → BP 与复盘设置 → 批量屏蔽 / 自定义音效」是一条真正的栈：
+   * 推入时下层保持挂载，返回只弹出栈顶。
+   * 这样三级页退场时露出来的一定是已就绪的二级页，
+   * 既不会闪到设置主页，也不会让二级页重播一次入场动画。
+   */
+
+  /**
+   * 推入子页：从「BP 与复盘设置」还能再叠一层三级页（批量屏蔽 / 自定义音效），
+   * 其余入口都从栈底重建。
+   */
+  const openSettingsPage = useCallback((page: SettingsPage) => {
+    setSettingsClosing(false);
+    setSettingsStack((stack) => {
+      const top = stack[stack.length - 1];
+      if (top === page) return stack;
+      if (top === 'draft' && (page === 'blocked' || page === 'custom-sfx')) return [...stack, page];
+      return [page];
+    });
+  }, []);
+
+  /**
+   * 弹出栈顶：子页播完退场动画后由 onBack 调用。
+   * 函数式更新保证连点 / 返回键并发时只弹掉一层，不会拿旧栈把已弹出的页写回去。
+   */
+  const closeSettingsPage = useCallback(() => {
+    setSettingsStack((stack) => stack.slice(0, -1));
+    // 退场已结束，底层偏移回到「有子页」的状态（此刻仍被子页盖着，不可见）
+    setSettingsClosing(false);
+  }, []);
+
+  /** 栈顶子页刚开始退场：收回底层左移偏移，露出的主页是完整居中的 */
+  const handleSubpageCloseStart = useCallback(() => setSettingsClosing(true), []);
+
   /* ---------------- 左右滑动切页 ----------------
    * 只有四个一级页面之间可以滑，而且必须让路给下面这些场景：
    *   1. BP 详细选人界面（已选定地图、进入 Ban/Pick 操作态）——选人时手指划过英雄池
    *      太常见了，这里滑一下就翻页会直接毁掉一局 BP；地图选择首页不受影响；
    *   2. 任意弹窗 / 抽屉打开时（复盘、保存、对位、英雄详情、更新说明）；
    *   3. 手指落在屏幕左右 28px 内（安卓全面屏侧滑返回的手势区）；
-   *   4. 落在可横向滚动的子容器里（职业筛选标签栏、横向卡片列表）；
-   *   5. 竖向位移占优或横向不足 56px（在滚列表 / 只是点了一下）。
-   * 前两条在这里判定，后三条由 useSwipePager / decideSwipe 负责。
+   *   4. 落在可横向滚动的子容器 / 输入控件里（职业筛选标签栏、表格、滑块）；
+   *   5. 竖向明显占优（在滚列表）。
+   * 第 1、2 条在这里判定，其余由 useMainTabSwipe 负责。
    */
   const overlayOpen = layers.length > 0;
   const draftLocked = tab === 'draft' && screen === 'draft' && draft !== null;
-  const swipeHandlers = useSwipePager({
+  const tabIndex = MAIN_TABS.indexOf(tab);
+  const swipeHandlers = useMainTabSwipe({
     enabled: !overlayOpen && !draftLocked && settingsPage === null && aboutPage === null,
-    onSwipe: (direction) => {
-      const next = MAIN_TABS[MAIN_TABS.indexOf(tab) + (direction === 'next' ? 1 : -1)];
+    index: tabIndex,
+    count: MAIN_TABS.length,
+    onCommit: (direction) => {
+      const next = MAIN_TABS[tabIndex + (direction === 'next' ? 1 : -1)];
       // 已经在最左 / 最右：不动，页面自己回弹
       if (next) goTab(next, direction);
     },
@@ -381,7 +765,7 @@ export default function App() {
           if (aboutSubpageRef.current) aboutSubpageRef.current.requestClose();
           else setAboutPage(null);
         } else if (settingsSubpageRef.current) settingsSubpageRef.current.requestClose();
-        else setSettingsPage(null);
+        else closeSettingsPage();
         break;
       case 'runGuard':
         runTopBackGuard();
@@ -399,7 +783,7 @@ export default function App() {
         void NativeApp.exitApp();
         break;
     }
-  }, [goTab, leaveDraft, showToast, t]);
+  }, [goTab, leaveDraft, showToast, t, closeSettingsPage]);
 
   /** 仅在原生壳里接管返回键；桌面浏览器 npm run dev 不注册任何监听 */
   useEffect(() => {
@@ -441,13 +825,13 @@ export default function App() {
           if (aboutSubpageRef.current) aboutSubpageRef.current.requestClose();
           else setAboutPage(null);
         } else if (settingsSubpageRef.current) settingsSubpageRef.current.requestClose();
-        else setSettingsPage(null);
+        else closeSettingsPage();
         event.preventDefault();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [closeSettingsPage]);
 
   /** 卸载时清掉未到期的提示定时器 */
   useEffect(
@@ -950,8 +1334,6 @@ export default function App() {
       {detailCandidate && (
         <BrawlerDetail
           candidate={detailCandidate}
-          blocked={blockedSet.has(detailCandidate.id)}
-          onToggleBlock={() => toggleBlocked(detailCandidate.id)}
           onClose={() => setDetailId(null)}
         />
       )}
@@ -1014,16 +1396,23 @@ export default function App() {
             : // 竖屏与桌面：大于 440px 时居中成紧凑面板，PC 上不会被横向拉伸
               'sm:max-w-[440px] sm:shadow-2xl sm:shadow-black/60 sm:ring-1 sm:ring-line/70'
         } ${navVisible ? 'has-bottom-nav' : ''} ${webUpdateBanner ? 'has-update-banner' : ''} ${
-          tab === 'about' && aboutPage === null ? 'about-main-tab' : ''
+          aboutEdgeToEdge ? 'about-main-tab' : ''
         }`}
       >
-        {webUpdateBanner}
-        {/* 滑动切页的跟手位移直接写在这一层上（见 useSwipePager），不动任何业务状态。
-            touch-pan-y 把横向手势留给 JS，否则 WebView 会先抢走 touchmove 并取消手势。 */}
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* 关于主界面的更新提示放在流光上方，不占外层的顶部空间。 */}
+        {!aboutEdgeToEdge && webUpdateBanner}
+        {/* 滑动切页的跟手位移直接写在这一层上（见 useMainTabSwipe），不动任何业务状态。
+            tab-swipe-pane 把横向手势留给 JS（touch-action: pan-y），否则 WebView 会先
+            抢走 touchmove 并取消手势，1:1 跟手就断在半路。
+            关于主界面是 edge-to-edge：负的下外边距让这一层多长一个底栏的高度，
+            页面底板与氛围光才能画到屏幕最底端，不在导航栏上沿提前收边。 */}
+        <div
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+          style={aboutEdgeToEdge ? { marginBottom: 'calc(0px - var(--nav-h))' } : undefined}
+        >
           <div
             key={tab}
-            className={`flex min-h-0 flex-1 flex-col overflow-hidden touch-pan-y ${pageAnim}`}
+            className={`tab-swipe-pane flex min-h-0 flex-1 flex-col overflow-hidden ${pageAnim}`}
             {...swipeHandlers}
           >
             {content}
@@ -1061,30 +1450,37 @@ export default function App() {
     return shell(
       <SettingsView
         snapshot={snap}
-        subpageOpen={settingsPage !== null}
+        subpageOpen={settingsStack.length > 0 && !settingsClosing}
         languageOpen={languageOpen}
         onLanguageOpenChange={setLanguageOpen}
-        onOpenPage={setSettingsPage}
+        onOpenPage={openSettingsPage}
         onOpenThemeColor={() => setThemeColorOpen(true)}
       />,
       true,
-      settingsPage ? (
-        <SettingsSubpage
-          key={settingsPage}
-          ref={settingsSubpageRef}
-          page={settingsPage}
-          onBack={() => setSettingsPage(settingsPage === 'blocked' ? 'draft' : null)}
-          snapshot={snap}
-          onPull={() => metaStore.pullNow()}
-          displayPrefs={displayPrefs}
-          onDisplayPrefsChange={handleDisplayPrefsChange}
-          blockedCount={blockedIds.length}
-          blockedIds={blockedIds}
-          onApplyBlockedIds={applyBlockedIds}
-          onOpenPage={setSettingsPage}
-          onOpenThemeColor={() => setThemeColorOpen(true)}
-        />
-      ) : null,
+      settingsStack.map((page, depth) => {
+        // 栈顶独占手势与返回键；下层保持挂载，退场时直接露出已就绪的上一层
+        const isTop = depth === settingsStack.length - 1;
+        return (
+          <SettingsSubpage
+            key={page}
+            ref={isTop ? settingsSubpageRef : undefined}
+            page={page}
+            depth={depth}
+            enabled={isTop}
+            onBack={closeSettingsPage}
+            onCloseStart={handleSubpageCloseStart}
+            snapshot={snap}
+            onPull={() => metaStore.pullNow()}
+            displayPrefs={displayPrefs}
+            onDisplayPrefsChange={handleDisplayPrefsChange}
+            blockedCount={blockedIds.length}
+            blockedIds={blockedIds}
+            onApplyBlockedIds={applyBlockedIds}
+            onOpenPage={openSettingsPage}
+            onOpenThemeColor={() => setThemeColorOpen(true)}
+          />
+        );
+      }),
     );
   }
 
@@ -1097,14 +1493,21 @@ export default function App() {
         updateInfo={updateInfo}
         qqGroupUrl={qqGroupUrl}
         subpageOpen={aboutPage !== null}
+        topBanner={aboutEdgeToEdge ? webUpdateBanner : null}
         onCheckUpdate={handleCheckUpdate}
         onShowUpdate={() => setUpdateOpen(true)}
         onOpenCredits={() => setAboutPage('credits')}
+        onOpenPrivacy={() => setAboutPage('privacy')}
         onImported={handleImportedBackup}
       />,
       true,
-      aboutPage === 'credits' ? (
-        <AboutSubpage key={aboutPage} ref={aboutSubpageRef} onBack={() => setAboutPage(null)} />
+      aboutPage !== null ? (
+        <AboutSubpage
+          key={aboutPage}
+          ref={aboutSubpageRef}
+          page={aboutPage}
+          onBack={() => setAboutPage(null)}
+        />
       ) : null,
     );
   }
@@ -1119,7 +1522,6 @@ export default function App() {
         onEdit={(record) => openMatchSheet(record, false)}
         onReview={handleOpenReview}
         onDelete={handleDeleteMatch}
-        onGoDraft={() => goTab('draft')}
       />,
       true,
     );

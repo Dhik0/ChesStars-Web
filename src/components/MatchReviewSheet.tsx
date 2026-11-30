@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Crown, Pencil, Volume2, VolumeX, X } from 'lucide-react';
+import { BookOpen, Crown, Info, Pencil, Volume2, VolumeX, X } from 'lucide-react';
 import type { MetaIndex } from '../data/metaIndex';
 import { useTranslation } from '../i18n';
 import type { MatchRecord } from '../services/matchHistoryStore';
@@ -7,13 +7,13 @@ import {
   GRADE_ORDER,
   GRADE_SYMBOL,
   reviewMatch,
-  type BpContext,
   type MetricKey,
   type PlayerReview,
   type ReviewGrade,
   type ReviewSide,
 } from '../services/reviewEngine';
-import { playReviewSfx, useSfxMuted } from '../services/reviewSfx';
+import { playReviewSfx, readReviewSound, useSfxMuted } from '../services/reviewSfx';
+import { browserPrefsStorage, readRevealInterval } from '../services/prefsStore';
 import { formatBigNumber } from '../utils/display';
 import { useModalFocus } from '../utils/modalFocus';
 import Avatar from './Avatar';
@@ -29,15 +29,13 @@ interface MatchReviewSheetProps {
   onClose: () => void;
 }
 
-/** 揭晓间隔：3 人以内 350ms 稳住节奏；超过 3 人（双方都录了）收紧到 260ms */
-const REVEAL_STEP_MS = 350;
-const REVEAL_STEP_FAST_MS = 260;
-
 /** 顶部高光播报条停留时长（与 banner-life 动画时长一致） */
 const BANNER_LIFE_MS = 2000;
 
 /** 与 index.css 的 m3-sheet-out 一致：退场播完再通知外层卸载 */
 const SHEET_EXIT_MS = 180;
+/** 与 index.css 的 m3-dialog-out 一致：评级说明弹窗的退场 */
+const LEGEND_EXIT_MS = 180;
 
 /**
  * 评级配色（对齐 Chess.com 的记谱习惯）：
@@ -46,7 +44,7 @@ const SHEET_EXIT_MS = 180;
  * 具体色值写在 index.css 的 `.grade-*` 里，浅色主题有一套压深的覆盖值——
  * 这里的 300/400 系亮色直接放到近白底上会看不清，所以不能继续写死在这。
  */
-const GRADE_TONE: Record<ReviewGrade, string> = {
+export const GRADE_TONE: Record<ReviewGrade, string> = {
   brilliant: 'grade-brilliant',
   great: 'grade-great',
   best: 'grade-best',
@@ -58,23 +56,6 @@ const GRADE_TONE: Record<ReviewGrade, string> = {
   blunder: 'grade-blunder',
 };
 
-/** BP 难度标签配色：逆风偏暖、优势偏冷，均势保持中性 */
-const CONTEXT_TONE: Record<BpContext, string> = {
-  disadvantaged: 'bg-red-500/10 text-danger ring-1 ring-red-500/25',
-  neutral: 'bg-press/40 text-muted ring-1 ring-line-strong/40',
-  advantaged: 'bg-accent-soft text-accent ring-1 ring-accent/25',
-};
-
-/** 整局标签配色 */
-const TAG_TONE: Record<string, string> = {
-  comeback: 'bg-cyan-400/10 text-brilliant ring-1 ring-cyan-400/30',
-  throw: 'bg-red-500/10 text-danger ring-1 ring-red-500/30',
-  allOnline: 'bg-green-500/10 text-strong ring-1 ring-green-500/30',
-  carry: 'bg-amber-400/10 text-gold ring-1 ring-amber-400/30',
-  shaky: 'bg-orange-400/10 tone-orange ring-1 ring-orange-400/30',
-  incomplete: 'bg-press/40 text-muted ring-1 ring-line-strong/40',
-};
-
 /** 卡片的稳定标识（同一英雄在同一侧不会重复） */
 const cardKeyOf = (player: PlayerReview): string => `${player.side}-${player.brawlerId}`;
 
@@ -82,7 +63,7 @@ const cardKeyOf = (player: PlayerReview): string => `${player.side}-${player.bra
  * 评级符号。`book` 用书本图标而不是 emoji——📖 在深色小角标里又糊又跳，
  * 与 ★ / ✓ 这种等宽排印放一起会显得杂乱。
  */
-function GradeGlyph({ grade, size = 15 }: { grade: ReviewGrade; size?: number }) {
+export function GradeGlyph({ grade, size = 15 }: { grade: ReviewGrade; size?: number }) {
   if (grade === 'book') {
     // 书本图标比文字符号更耐看，但要跟字号同档，太小会糊成一团
     return <BookOpen size={size - 1} strokeWidth={2.6} aria-hidden />;
@@ -124,7 +105,7 @@ function StatCell({
   );
 }
 
-/** 分区标题：阵营色点 + 名称 */
+/** 分区标题：阵营色点 + 名称（靠间距分组，不画延长线） */
 function TeamHeader({ side }: { side: ReviewSide }) {
   const { t } = useTranslation();
   const ally = side === 'ally';
@@ -137,7 +118,6 @@ function TeamHeader({ side }: { side: ReviewSide }) {
       <h3 className={`text-[11px] font-bold tracking-wide ${ally ? 'text-ally' : 'text-enemy'}`}>
         {t(ally ? 'review.allyTeam' : 'review.enemyTeam')}
       </h3>
-      <span className="h-px flex-1 bg-line" />
     </div>
   );
 }
@@ -145,6 +125,7 @@ function TeamHeader({ side }: { side: ReviewSide }) {
 /**
  * 评级角标。
  *
+ * 方块里只放符号，名称交给右上角的评级说明弹窗，卡片这一行因此能保持齐平。
  * 只有 `!!` 是可点的（点一下重播妙手音效 + 重新触发流光），其余档位只有视觉弹出。
  * `fxNonce` 变化时用 key 强制重挂波纹 / 闪光层，从而让动画重播。
  */
@@ -161,17 +142,17 @@ function GradeBadge({
 }) {
   const { t } = useTranslation();
   const playable = grade === 'brilliant';
-  const cls = `flex h-11 w-11 shrink-0 flex-col items-center justify-center gap-0.5 rounded-lg border ${
+  const cls = `flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border ${
     GRADE_TONE[grade]
   } ${revealed ? 'animate-grade-pop' : 'opacity-0'}`;
-  const body = (
-    <>
-      <GradeGlyph grade={grade} />
-      <span className="text-[8px] font-semibold leading-none">{t(`review.grade.${grade}`)}</span>
-    </>
-  );
 
-  if (!playable) return <span className={cls}>{body}</span>;
+  if (!playable) {
+    return (
+      <span className={cls}>
+        <GradeGlyph grade={grade} size={20} />
+      </span>
+    );
+  }
 
   return (
     <span className="relative inline-flex shrink-0">
@@ -192,15 +173,18 @@ function GradeBadge({
       )}
       <button
         type="button"
-        onClick={() => {
-          playReviewSfx(grade);
+        onClick={(e) => {
+          // 点角标只重播，不触发「跳过揭晓」
+          e.stopPropagation();
+          // 该评级配过自定义音频就播它，否则跟随全局预设（预设只在 !! 出声）
+          playReviewSfx(grade, readReviewSound());
           onReplay?.();
         }}
         aria-label={`${t(`review.grade.${grade}`)} · ${GRADE_SYMBOL[grade]}`}
         title={t(`review.grade.${grade}`)}
         className={`${cls} transition-transform active:scale-95`}
       >
-        {body}
+        <GradeGlyph grade={grade} size={20} />
       </button>
     </span>
   );
@@ -312,20 +296,13 @@ function ReviewCard({
               </span>
             )}
           </div>
-          <div className="mt-1 flex items-center gap-1">
-            <span
-              className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold leading-none ${
-                CONTEXT_TONE[player.bpContext]
-              }`}
-            >
-              {t(`review.context.${player.bpContext}`)}
-            </span>
-            {player.score !== null && (
+          {player.score !== null && (
+            <div className="mt-1 flex items-center gap-1">
               <span className="shrink-0 text-[9.5px] tabular-nums text-subtle">
                 {t('review.scoreLabel')} {player.score}
               </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {grade ? (
@@ -400,14 +377,87 @@ function ReviewCard({
 }
 
 /**
+ * 评级说明弹窗：9 档符号 → 名称，一行一档，不再附解释。
+ *
+ * 它是复盘浮层里的一层，关掉只收自己：遮罩、关闭按钮、返回键都不该把复盘页一起带走。
+ */
+function GradeLegend({
+  closing,
+  onClose,
+}: {
+  closing: boolean;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocus(dialogRef);
+
+  return (
+    <div
+      className={`pointer-events-auto absolute inset-0 z-30 flex items-center justify-center scrim-strong px-4 ${
+        closing ? 'm3-scrim-out' : 'm3-scrim-in'
+      }`}
+      onClick={(e) => {
+        // 退场期间也吃掉点击，避免连点穿透到外层把整页复盘关掉
+        e.stopPropagation();
+        if (!closing) onClose();
+      }}
+      role="presentation"
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="grade-legend-title"
+        className={`flex max-h-[76vh] w-full max-w-[340px] flex-col overflow-hidden rounded-2xl bg-raised shadow-2xl ${
+          closing ? 'm3-dialog-out' : 'm3-dialog-in'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2 px-3.5 pb-1.5 pt-3.5">
+          <h2 id="grade-legend-title" className="text-[14px] font-semibold text-fg">
+            {t('review.legendTitle')}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-subtle active:bg-press"
+            aria-label={t('common.close')}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <ul className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3">
+          {GRADE_ORDER.map((grade) => (
+            <li key={grade} className="flex items-center gap-2 py-1">
+              <span
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border ${GRADE_TONE[grade]}`}
+              >
+                <GradeGlyph grade={grade} size={13} />
+              </span>
+              <p className="min-w-0 flex-1 truncate text-[11.5px] font-semibold leading-tight text-fg">
+                {t(`review.grade.${grade}`)}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+/**
  * 局后技术复盘浮层（我方 + 敌方 6 人）。
  *
  * 进来先算分（纯本地），再按「我方 → 敌方」的固定顺序揭晓评级角标；
  * 只揭晓真正有评级的英雄——没录数据的人没有角标，不该占节奏。
- * 3 人以内用 350ms，超过 3 人收紧到 260ms，避免 6 个人揭晓拖成两秒以上。
+ * 每档按「得分展示间隔」的节奏揭晓（默认 0.8 秒）；还没演完时点卡片区 / 空白处可以直接全部亮出来。
  *
- * 声音只在 `!!` 出现时响（参照 Chess.com）。声音响起的同时，该卡片会扫过一道青蓝流光、
- * 角标炸开一圈波纹，并在顶部弹一条播报条——小屏上卡片可能还在屏幕外，
+ * 声音按评级分发：某个评级在设置里配过自定义音频就播它；没配则跟随全局预设，
+ * 而预设只在 `!!` 出现时响（参照 Chess.com）。声音响起的同时，`!!` 那张卡片会扫过一道
+ * 青蓝流光、角标炸开一圈波纹，并在顶部弹一条播报条——小屏上卡片可能还在屏幕外，
  * 播报条是「听得到但找不到人」的兜底，点一下直接滚过去。
  */
 export default function MatchReviewSheet({
@@ -425,9 +475,15 @@ export default function MatchReviewSheet({
   const finished = useRef(false);
   const closeTimer = useRef<number | null>(null);
 
+  /** 评级说明弹窗：自己一套开关与退场计时，不影响外层复盘页 */
+  const [legendOpen, setLegendOpen] = useState(false);
+  const [legendClosing, setLegendClosing] = useState(false);
+  const legendTimer = useRef<number | null>(null);
+
   useEffect(
     () => () => {
       if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+      if (legendTimer.current !== null) window.clearTimeout(legendTimer.current);
     },
     [],
   );
@@ -436,11 +492,24 @@ export default function MatchReviewSheet({
   const beginClose = (action: () => void) => {
     if (finished.current) return;
     finished.current = true;
+    // 退场期间不再揭晓，避免「人都走了还在响」
+    clearRevealTimers();
     setClosing(true);
     closeTimer.current = window.setTimeout(() => {
       action();
       closeTimer.current = null;
     }, SHEET_EXIT_MS);
+  };
+
+  /** 评级说明：退场播完再卸载，连点只认第一次 */
+  const closeLegend = () => {
+    if (legendTimer.current !== null) return;
+    setLegendClosing(true);
+    legendTimer.current = window.setTimeout(() => {
+      legendTimer.current = null;
+      setLegendClosing(false);
+      setLegendOpen(false);
+    }, LEGEND_EXIT_MS);
   };
 
   const review = useMemo(() => reviewMatch(idx, record), [idx, record]);
@@ -450,7 +519,6 @@ export default function MatchReviewSheet({
     () => [...review.allyReviews, ...review.enemyReviews].filter((p) => p.grade !== null),
     [review],
   );
-  const stepMs = rated.length > 3 ? REVEAL_STEP_FAST_MS : REVEAL_STEP_MS;
   const revealIndexOf = useMemo(() => {
     const map = new Map<PlayerReview, number>();
     rated.forEach((player, i) => map.set(player, i));
@@ -471,32 +539,49 @@ export default function MatchReviewSheet({
   }, [review]);
 
   const [revealed, setRevealed] = useState(0);
+  /**
+   * 揭晓间隔（毫秒）：打开时现读设置，改完「得分展示间隔」下一局就按新节奏演，
+   * 不需要重启，也不走 App 的偏好下传。
+   */
+  const [revealStepMs] = useState(() =>
+    Math.round(readRevealInterval(browserPrefsStorage()) * 1000),
+  );
   /** 每张卡片的 `!!` 特效触发计数：+1 即重放流光 / 波纹 */
   const [fx, setFx] = useState<Record<string, number>>({});
   /** 顶部高光播报条：后触发的直接替换前一个 */
   const [banner, setBanner] = useState<{ player: PlayerReview; at: number } | null>(null);
+  /** 揭晓用的定时器：跳过 / 卸载都要一次清干净 */
+  const revealTimers = useRef<number[]>([]);
+
+  const clearRevealTimers = () => {
+    for (const timer of revealTimers.current) window.clearTimeout(timer);
+    revealTimers.current = [];
+  };
 
   const bumpFx = (key: string) =>
     setFx((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
 
-  // 逐个揭晓：到点弹角标；只有 !! 出声 + 触发联动特效
+  // 逐个揭晓：到点弹角标；每个评级都交给播放模块按「自定义优先、否则预设」发声
   useEffect(() => {
     setRevealed(0);
-    const timers = rated.map((player, index) =>
+    const sound = readReviewSound();
+    revealTimers.current = rated.map((player, index) =>
       window.setTimeout(() => {
         setRevealed(index + 1);
-        if (player.grade === 'brilliant') {
-          playReviewSfx(player.grade);
+        const grade = player.grade;
+        if (grade) {
+          // 该评级配过自定义音频就播它；没配则跟随全局预设（预设只在 !! 出声）
+          playReviewSfx(grade, sound);
+        }
+        if (grade === 'brilliant') {
           const key = cardKeyOf(player);
           setFx((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
           setBanner({ player, at: Date.now() });
         }
-      }, stepMs * (index + 1)),
+      }, revealStepMs * (index + 1)),
     );
-    return () => {
-      for (const timer of timers) window.clearTimeout(timer);
-    };
-  }, [rated, stepMs]);
+    return clearRevealTimers;
+  }, [rated, revealStepMs]);
 
   // 播报条 2s 自动消失；连续触发时新 banner 会重置计时
   useEffect(() => {
@@ -504,6 +589,19 @@ export default function MatchReviewSheet({
     const timer = window.setTimeout(() => setBanner(null), BANNER_LIFE_MS);
     return () => window.clearTimeout(timer);
   }, [banner]);
+
+  // 返回键（Escape）只收评级说明：捕获阶段拦下，避免外层把整页带走
+  useEffect(() => {
+    if (!legendOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeLegend();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [legendOpen]);
 
   if (!review.eligible) return null;
 
@@ -513,6 +611,13 @@ export default function MatchReviewSheet({
 
   /** 点击角标重播：音效由角标自己播，这里只负责重放卡片特效 */
   const replayFx = (player: PlayerReview) => bumpFx(cardKeyOf(player));
+
+  /** 还没演完就点一下：清掉剩余定时器，全员立刻亮出来 */
+  const skipReveal = () => {
+    if (revealed >= rated.length) return;
+    clearRevealTimers();
+    setRevealed(rated.length);
+  };
 
   /** 点击播报条：滚到那张卡片并重放流光 */
   const focusPlayer = (player: PlayerReview) => {
@@ -563,8 +668,8 @@ export default function MatchReviewSheet({
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶部：地图 / 模式 / 比分 / 音效开关 */}
-        <div className="shrink-0 border-b border-line px-3 py-2.5">
+        {/* 顶部：地图 / 模式 / 比分 / 评级说明 / 音效开关（靠间距分区，不画通栏分割线） */}
+        <div className="shrink-0 px-3 py-2.5">
           <div className="flex items-center gap-2">
             <ModeIcon mode={record.mode} size={16} />
             <div className="min-w-0 flex-1">
@@ -590,6 +695,17 @@ export default function MatchReviewSheet({
 
             <button
               type="button"
+              onClick={() => setLegendOpen(true)}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted active:bg-press"
+              aria-label={t('review.legendAria')}
+              aria-haspopup="dialog"
+              aria-expanded={legendOpen}
+            >
+              <Info size={15} />
+            </button>
+
+            <button
+              type="button"
               onClick={toggle}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted active:bg-press"
               aria-label={muted ? t('review.soundOff') : t('review.soundOn')}
@@ -608,8 +724,8 @@ export default function MatchReviewSheet({
             </button>
           </div>
 
-          {/* 对局总览：双色均分方块 + 标签 + 评级符号汇总 */}
-          <div className="mt-2 rounded-lg border border-line bg-app/50 p-1.5">
+          {/* 对局总览：双色均分方块 + 评级符号汇总（平涂底色分层，不再套边框） */}
+          <div className="mt-2 rounded-lg bg-app/50 p-1.5">
             <div className="flex items-stretch gap-1.5">
               <div className="flex min-w-0 flex-1 flex-col items-center justify-center rounded-md border border-ally/40 bg-ally/10 py-1">
                 <span className="text-[9px] leading-none text-ally/80">
@@ -637,33 +753,18 @@ export default function MatchReviewSheet({
               )}
             </div>
 
-            {(review.tags.length > 0 || gradeSummary.length > 0) && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                {review.tags.map((tag) => (
+            {gradeSummary.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5">
+                {gradeSummary.map(({ grade, count }) => (
                   <span
-                    key={tag}
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      TAG_TONE[tag] ?? TAG_TONE.incomplete
-                    }`}
+                    key={grade}
+                    title={t(`review.grade.${grade}`)}
+                    className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-bold leading-none ${GRADE_TONE[grade]}`}
                   >
-                    {t(`review.tag.${tag}`)}
+                    <GradeGlyph grade={grade} size={13} />
+                    <span className="tabular-nums">{count}</span>
                   </span>
                 ))}
-
-                {gradeSummary.length > 0 && (
-                  <span className="ml-auto flex items-center gap-1">
-                    {gradeSummary.map(({ grade, count }) => (
-                      <span
-                        key={grade}
-                        title={t(`review.grade.${grade}`)}
-                        className={`flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-bold leading-none ${GRADE_TONE[grade]}`}
-                      >
-                        <GradeGlyph grade={grade} size={12} />
-                        <span className="tabular-nums">{count}</span>
-                      </span>
-                    ))}
-                  </span>
-                )}
               </div>
             )}
           </div>
@@ -709,7 +810,10 @@ export default function MatchReviewSheet({
             结果就是容器永远不溢出、滚轮和触屏都滚不动（V2.2 实测 bug）。
             这里也不能加 overflow-hidden——那是卡片裁剪流光专用的。
           */}
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2.5">
+          <div
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2.5"
+            onClick={skipReveal}
+          >
             <div className="grid gap-2.5 landscape:grid-cols-2 landscape:grid-flow-col landscape:grid-rows-[auto_auto_auto_auto] landscape:gap-1.5 landscape:items-stretch">
               <section className="landscape:contents">
                 <TeamHeader side="ally" />
@@ -747,6 +851,9 @@ export default function MatchReviewSheet({
           </button>
         </div>
       </div>
+
+      {/* 评级说明弹窗：挂在浮层最外层，避免被复盘页的圆角与 overflow 裁掉 */}
+      {legendOpen && <GradeLegend closing={legendClosing} onClose={closeLegend} />}
     </div>
   );
 }

@@ -27,6 +27,11 @@ import {
   type MatchStat,
   type ObjectiveKind,
 } from '../services/matchHistoryStore';
+import {
+  browserPrefsStorage,
+  readExactStatMode,
+  writeExactStatMode,
+} from '../services/prefsStore';
 import type { MetricKey } from '../services/reviewEngine';
 import { unlockSfx } from '../services/reviewSfx';
 import Avatar from './Avatar';
@@ -59,7 +64,10 @@ interface MatchSaveSheetProps {
 
 /**
  * 输入框草稿：数值一律以字符串保存，空串 = 未填（保存时转回 null）。
- * 伤害 / 治疗 / 承伤 / 金库伤害存的是「万」，其它指标存原始整数。
+ *
+ * 字符串只是**当前模式的显示层**：大致模式写 `11.5`、准确模式写 `115000`，
+ * 指的是同一个值。真正参与落库与评分的是 `exact` 里的原始整数，
+ * 所以来回切模式不会因为反复乘除 10000 掉精度。
  */
 interface StatDraft {
   kills: string;
@@ -68,14 +76,27 @@ interface StatDraft {
   healing: string;
   damageTaken: string;
   objective: string;
+  /** 「万」类字段的精确原值（击杀 / 死亡与整数型模式指标不进这里） */
+  exact: Record<WanField, number | null>;
   isSelf: boolean;
   isStarPlayer: boolean;
 }
+
+/** 按「万」录入的大数值字段 */
+type WanField = 'damage' | 'healing' | 'damageTaken' | 'objective';
+
+/** 输入框文本字段（不含「我 / 最佳」两个标记） */
+type StatTextField = 'kills' | 'deaths' | WanField;
 
 type Side = 'ally' | 'enemy';
 
 /** 参与金标比较的项（死亡不算领跑项） */
 const LEADER_KEYS: readonly MetricKey[] = ['kills', 'damage', 'healing', 'damageTaken', 'objective'];
+
+/** 精确原值 → 当前模式的输入框文本：准确模式直出整数，大致模式折成「万」 */
+function formatWanValue(value: number | null, exactMode: boolean): string {
+  return exactMode ? formatStatInput(value) : formatWanInput(value);
+}
 
 function draftFrom(
   stat:
@@ -91,17 +112,23 @@ function draftFrom(
     | undefined,
   isSelf: boolean,
   objectiveKind: ObjectiveKind | null,
+  exactMode: boolean,
 ): StatDraft {
+  const damage = stat?.damage ?? null;
+  const healing = stat?.healing ?? null;
+  const damageTaken = stat?.damageTaken ?? null;
   const objectiveValue = stat?.objectiveValue ?? null;
+  const objectiveWan = objectiveIsWan(objectiveKind);
   return {
     kills: formatStatInput(stat?.kills ?? null),
     deaths: formatStatInput(stat?.deaths ?? null),
-    damage: formatWanInput(stat?.damage ?? null),
-    healing: formatWanInput(stat?.healing ?? null),
-    damageTaken: formatWanInput(stat?.damageTaken ?? null),
-    objective: objectiveIsWan(objectiveKind)
-      ? formatWanInput(objectiveValue)
+    damage: formatWanValue(damage, exactMode),
+    healing: formatWanValue(healing, exactMode),
+    damageTaken: formatWanValue(damageTaken, exactMode),
+    objective: objectiveWan
+      ? formatWanValue(objectiveValue, exactMode)
       : formatStatInput(objectiveValue),
+    exact: { damage, healing, damageTaken, objective: objectiveWan ? objectiveValue : null },
     isSelf,
     isStarPlayer: stat?.isStarPlayer ?? false,
   };
@@ -110,23 +137,60 @@ function draftFrom(
 /** 只保留非负整数：粘贴 / 输入法带进来的其它字符直接吞掉 */
 const digitsOnly = (value: string): string => value.replace(/\D/g, '');
 
-/** 草稿 → 原始整数（万单位自动 ×10000） */
+/**
+ * 草稿 → 原始整数。
+ *
+ * 「万」类字段一律读 `exact`，不读文本——文本随模式变化，精确原值才是唯一真源。
+ */
 function rawOf(draft: StatDraft, key: MetricKey, objectiveKind: ObjectiveKind | null): number | null {
   switch (key) {
     case 'kills':
       return parseStatInput(draft.kills);
     case 'damage':
-      return parseWanInput(draft.damage);
+      return draft.exact.damage;
     case 'healing':
-      return parseWanInput(draft.healing);
+      return draft.exact.healing;
     case 'damageTaken':
-      return parseWanInput(draft.damageTaken);
+      return draft.exact.damageTaken;
     case 'objective':
       return objectiveIsWan(objectiveKind)
-        ? parseWanInput(draft.objective)
+        ? draft.exact.objective
         : parseStatInput(draft.objective);
     default:
       return null;
+  }
+}
+
+/**
+ * 写入单个文本字段：大数值字段顺带刷新精确原值。
+ *
+ * 大致模式按「万」解析、准确模式按整数解析，落盘的永远是原始整数；
+ * 击杀 / 死亡 / 整数型模式指标只存文本。
+ */
+function applyField(
+  draft: StatDraft,
+  field: StatTextField,
+  text: string,
+  exactMode: boolean,
+  objectiveKind: ObjectiveKind | null,
+): StatDraft {
+  const exactValue = exactMode ? parseStatInput(text) : parseWanInput(text);
+  switch (field) {
+    case 'kills':
+      return { ...draft, kills: text };
+    case 'deaths':
+      return { ...draft, deaths: text };
+    case 'damage':
+      return { ...draft, damage: text, exact: { ...draft.exact, damage: exactValue } };
+    case 'healing':
+      return { ...draft, healing: text, exact: { ...draft.exact, healing: exactValue } };
+    case 'damageTaken':
+      return { ...draft, damageTaken: text, exact: { ...draft.exact, damageTaken: exactValue } };
+    case 'objective':
+      // 只有金库伤害按「万」，其余是进球 / 秒数 / 星星 / 宝石的整数
+      return objectiveIsWan(objectiveKind)
+        ? { ...draft, objective: text, exact: { ...draft.exact, objective: exactValue } }
+        : { ...draft, objective: text };
   }
 }
 
@@ -138,6 +202,7 @@ function StatRowEditor({
   draft,
   side,
   objectiveKind,
+  exactMode,
   isLeader,
   onToggleSelf,
   onToggleStar,
@@ -150,15 +215,20 @@ function StatRowEditor({
   draft: StatDraft;
   side: Side;
   objectiveKind: ObjectiveKind | null;
+  /** true = 准确模式：不显示「万」，按完整整数录入 */
+  exactMode: boolean;
   /** 该行是否在某个指标上领跑全场 */
   isLeader: (key: MetricKey) => boolean;
   onToggleSelf?: () => void;
   onToggleStar: () => void;
-  onChange: (field: keyof StatDraft, value: string) => void;
+  onChange: (field: StatTextField, value: string) => void;
 }) {
   const { t } = useTranslation();
   const id = Number(brawlerId);
   const ally = side === 'ally';
+  // 大致模式挂「万」角标并接受小数，准确模式收纯整数、不挂角标
+  const wanUnit = exactMode ? undefined : t('save.unitWan');
+  const sanitizeWan = exactMode ? digitsOnly : sanitizeWanTyping;
 
   return (
     <div
@@ -209,9 +279,9 @@ function StatRowEditor({
         <StatFieldInput
           label={t('save.damage')}
           value={draft.damage}
-          unit={t('save.unitWan')}
+          unit={wanUnit}
           gold={isLeader('damage')}
-          onChange={(v) => onChange('damage', sanitizeWanTyping(v))}
+          onChange={(v) => onChange('damage', sanitizeWan(v))}
         />
       </div>
 
@@ -220,28 +290,25 @@ function StatRowEditor({
         <StatFieldInput
           label={t('save.healing')}
           value={draft.healing}
-          unit={t('save.unitWan')}
+          unit={wanUnit}
           gold={isLeader('healing')}
-          onChange={(v) => onChange('healing', sanitizeWanTyping(v))}
+          onChange={(v) => onChange('healing', sanitizeWan(v))}
         />
         <StatFieldInput
           label={t('save.damageTaken')}
           value={draft.damageTaken}
-          unit={t('save.unitWan')}
+          unit={wanUnit}
           gold={isLeader('damageTaken')}
-          onChange={(v) => onChange('damageTaken', sanitizeWanTyping(v))}
+          onChange={(v) => onChange('damageTaken', sanitizeWan(v))}
         />
         {objectiveKind && (
           <StatFieldInput
             label={t(`objective.${objectiveKind}`)}
             value={draft.objective}
-            unit={objectiveIsWan(objectiveKind) ? t('save.unitWan') : undefined}
+            unit={objectiveIsWan(objectiveKind) ? wanUnit : undefined}
             gold={isLeader('objective')}
             onChange={(v) =>
-              onChange(
-                'objective',
-                objectiveIsWan(objectiveKind) ? sanitizeWanTyping(v) : digitsOnly(v),
-              )
+              onChange('objective', objectiveIsWan(objectiveKind) ? sanitizeWan(v) : digitsOnly(v))
             }
           />
         )}
@@ -261,8 +328,10 @@ function StatRowEditor({
  * 「先存阵容，打完再补录」保留在顶部卡片里：一键以 pending 落库，用户可以立刻切回游戏。
  *
  * 指标口径对齐官方结算面板：击杀 / 死亡 / 造成伤害 / 治疗 / 承受伤害 + 1 项模式专属。
- * 大数值（伤害 / 治疗 / 承伤 / 金库伤害）按「万」录入——手机上敲 5 位数太慢，
- * 而 `8.02` 这种两位小数已经足够精确（误差 ≤ 50）。
+ * 大数值（伤害 / 治疗 / 承伤 / 金库伤害）有两档录入精度，弹窗内一键切换：
+ *   - 大致（默认）：按「万」录入，`8.02` 就是 `80200`，手机上敲得快；
+ *   - 准确：直接录完整整数 `115420`，照抄结算面板不换算。
+ * 两档只影响显示与解析，落库与评分永远是同一份原始整数。
  *
  * 数值输入框刻意不做「默认 0」：空串就是 null（没填），0 才是真的 0。
  * 用 0 兜底会让复盘引擎把「没记录」当成「零输出」。
@@ -297,18 +366,50 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
   };
 
   const objectiveKind = objectiveKindOf(record.mode);
+  /** 数值精度：大致（万）/ 准确。默认取偏好，弹窗内切换后写回，下次打开沿用 */
+  const [exactStatMode, setExactStatMode] = useState<boolean>(() =>
+    readExactStatMode(browserPrefsStorage()),
+  );
   const [score, setScore] = useState<MatchScore | null>(record.score);
   const [team, setTeam] = useState<Side>('ally');
   const [allyStats, setAllyStats] = useState<StatDraft[]>(() =>
     record.allyPicks.map((_, i) =>
-      draftFrom(record.allyStats[i], record.allyStats[i]?.isSelf ?? false, objectiveKind),
+      draftFrom(
+        record.allyStats[i],
+        record.allyStats[i]?.isSelf ?? false,
+        objectiveKind,
+        exactStatMode,
+      ),
     ),
   );
   const [enemyStats, setEnemyStats] = useState<StatDraft[]>(() =>
-    (record.enemyStats ?? []).map((stat) => draftFrom(stat, false, objectiveKind)),
+    (record.enemyStats ?? []).map((stat) =>
+      draftFrom(stat, false, objectiveKind, exactStatMode),
+    ),
   );
 
   const setOf = (side: Side) => (side === 'ally' ? allyStats : enemyStats);
+
+  /**
+   * 切换「大致 / 准确」：两队的显示文本按精确原值重建，再把选择写回偏好。
+   * 没手动改过的格子只是换一种写法，值本身不变；导入的精确数值也不会掉精度。
+   */
+  const applyExactMode = (next: boolean) => {
+    if (next === exactStatMode) return;
+    setExactStatMode(next);
+    writeExactStatMode(browserPrefsStorage(), next);
+    const reformat = (draft: StatDraft): StatDraft => ({
+      ...draft,
+      damage: formatWanValue(draft.exact.damage, next),
+      healing: formatWanValue(draft.exact.healing, next),
+      damageTaken: formatWanValue(draft.exact.damageTaken, next),
+      objective: objectiveIsWan(objectiveKind)
+        ? formatWanValue(draft.exact.objective, next)
+        : draft.objective,
+    });
+    setAllyStats((prev) => prev.map(reformat));
+    setEnemyStats((prev) => prev.map(reformat));
+  };
 
   /**
    * 全场单项最高（6 人一起比）：返回 `${side}-${index}-${key}` 集合。
@@ -341,9 +442,12 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
   /** 再点一次同一比分 = 取消，回到「待补录」 */
   const pickScore = (next: MatchScore) => setScore((prev) => (prev === next ? null : next));
 
-  const updateDraft = (side: Side, index: number, patch: Partial<StatDraft>) => {
+  /** 写单格：文本与该格的精确原值一起更新，切模式时才能无损重算显示 */
+  const updateField = (side: Side, index: number, field: StatTextField, value: string) => {
     const apply = (prev: StatDraft[]) =>
-      prev.map((s, i) => (i === index ? { ...s, ...patch } : s));
+      prev.map((s, i) =>
+        i === index ? applyField(s, field, value, exactStatMode, objectiveKind) : s,
+      );
     if (side === 'ally') setAllyStats(apply);
     else setEnemyStats(apply);
   };
@@ -374,21 +478,16 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
 
   const buildAllyStats = (): MatchStat[] =>
     record.allyPicks.map((pick, i) => {
-      const draft = allyStats[i] ?? draftFrom(undefined, false, objectiveKind);
+      const draft = allyStats[i] ?? draftFrom(undefined, false, objectiveKind, exactStatMode);
       return {
         brawlerId: pick.brawlerId,
-        kills: parseStatInput(draft.kills),
+        kills: rawOf(draft, 'kills', objectiveKind),
         deaths: parseStatInput(draft.deaths),
-        damage: parseWanInput(draft.damage),
-        healing: parseWanInput(draft.healing),
-        damageTaken: parseWanInput(draft.damageTaken),
+        damage: rawOf(draft, 'damage', objectiveKind),
+        healing: rawOf(draft, 'healing', objectiveKind),
+        damageTaken: rawOf(draft, 'damageTaken', objectiveKind),
         // 淘汰赛没有第 5 项，历史里残留的值也一并清成 null
-        objectiveValue:
-          objectiveKind === null
-            ? null
-            : objectiveIsWan(objectiveKind)
-              ? parseWanInput(draft.objective)
-              : parseStatInput(draft.objective),
+        objectiveValue: objectiveKind === null ? null : rawOf(draft, 'objective', objectiveKind),
         isSelf: draft.isSelf,
         isStarPlayer: draft.isStarPlayer,
       };
@@ -396,20 +495,15 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
 
   const buildEnemyStats = (): EnemyStat[] =>
     record.enemyPicks.map((pick, i) => {
-      const draft = enemyStats[i] ?? draftFrom(undefined, false, objectiveKind);
+      const draft = enemyStats[i] ?? draftFrom(undefined, false, objectiveKind, exactStatMode);
       return {
         brawlerId: pick.brawlerId,
-        kills: parseStatInput(draft.kills),
+        kills: rawOf(draft, 'kills', objectiveKind),
         deaths: parseStatInput(draft.deaths),
-        damage: parseWanInput(draft.damage),
-        healing: parseWanInput(draft.healing),
-        damageTaken: parseWanInput(draft.damageTaken),
-        objectiveValue:
-          objectiveKind === null
-            ? null
-            : objectiveIsWan(objectiveKind)
-              ? parseWanInput(draft.objective)
-              : parseStatInput(draft.objective),
+        damage: rawOf(draft, 'damage', objectiveKind),
+        healing: rawOf(draft, 'healing', objectiveKind),
+        damageTaken: rawOf(draft, 'damageTaken', objectiveKind),
+        objectiveValue: objectiveKind === null ? null : rawOf(draft, 'objective', objectiveKind),
         isStarPlayer: draft.isStarPlayer,
       };
     });
@@ -569,39 +663,66 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
               <span className="shrink-0 text-[9px] text-faint">{t('save.statsHint')}</span>
             </div>
 
-            <div
-              className="mb-2 grid grid-cols-2 gap-1 rounded-lg bg-app/70 p-0.5"
-              role="tablist"
-              aria-label={t('save.statsTitle')}
-            >
-              {(['ally', 'enemy'] as const).map((side) => {
-                const active = team === side;
-                const ally = side === 'ally';
-                return (
-                  <button
-                    key={side}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setTeam(side)}
-                    className={`flex h-8 items-center justify-center gap-1.5 rounded-md text-[11.5px] font-semibold transition-colors ${
-                      active
-                        ? ally
-                          ? 'bg-ally/15 text-ally ring-1 ring-ally/40'
-                          : 'bg-enemy/15 text-enemy ring-1 ring-enemy/40'
-                        : 'text-muted active:bg-press'
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${ally ? 'bg-ally' : 'bg-enemy'} ${
-                        active ? '' : 'opacity-40'
+            <div className="mb-2 flex items-stretch gap-1.5">
+              <div
+                className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-lg bg-app/70 p-0.5"
+                role="tablist"
+                aria-label={t('save.statsTitle')}
+              >
+                {(['ally', 'enemy'] as const).map((side) => {
+                  const active = team === side;
+                  const ally = side === 'ally';
+                  return (
+                    <button
+                      key={side}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setTeam(side)}
+                      className={`flex h-8 items-center justify-center gap-1.5 rounded-md text-[11.5px] font-semibold transition-colors ${
+                        active
+                          ? ally
+                            ? 'bg-ally/15 text-ally ring-1 ring-ally/40'
+                            : 'bg-enemy/15 text-enemy ring-1 ring-enemy/40'
+                          : 'text-muted active:bg-press'
                       }`}
-                      aria-hidden
-                    />
-                    {t(ally ? 'save.teamAlly' : 'save.teamEnemy')}
-                  </button>
-                );
-              })}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${ally ? 'bg-ally' : 'bg-enemy'} ${
+                          active ? '' : 'opacity-40'
+                        }`}
+                        aria-hidden
+                      />
+                      {t(ally ? 'save.teamAlly' : 'save.teamEnemy')}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 数值精度：大致按「万」估、准确录完整整数；两边共用同一份精确数据 */}
+              <div
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-app/70 p-0.5"
+                role="radiogroup"
+                aria-label={t('save.statModeAria')}
+              >
+                {([false, true] as const).map((exact) => {
+                  const active = exactStatMode === exact;
+                  return (
+                    <button
+                      key={exact ? 'exact' : 'wan'}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => applyExactMode(exact)}
+                      className={`flex h-8 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[10px] font-semibold transition-colors ${
+                        active ? 'bg-accent-soft text-accent' : 'text-muted active:bg-press'
+                      }`}
+                    >
+                      {t(exact ? 'save.statModeExact' : 'save.statModeWan')}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -614,15 +735,14 @@ const MatchSaveSheet = forwardRef<MatchSaveSheetHandle, MatchSaveSheetProps>(fun
                     brawlerId={pick.brawlerId}
                     name={info ? brawler(info.name) : `#${pick.brawlerId}`}
                     fallbackName={info?.name ?? `#${pick.brawlerId}`}
-                    draft={drafts[index] ?? draftFrom(undefined, false, objectiveKind)}
+                    draft={drafts[index] ?? draftFrom(undefined, false, objectiveKind, exactStatMode)}
                     side={team}
                     objectiveKind={objectiveKind}
+                    exactMode={exactStatMode}
                     isLeader={(key) => leaderKeys.has(`${team}-${index}-${key}`)}
                     onToggleSelf={team === 'ally' ? () => toggleSelf(index) : undefined}
                     onToggleStar={() => toggleStar(team, index)}
-                    onChange={(field, value) =>
-                      updateDraft(team, index, { [field]: value } as Partial<StatDraft>)
-                    }
+                    onChange={(field, value) => updateField(team, index, field, value)}
                   />
                 );
               })}
@@ -682,7 +802,8 @@ function FlagChip({
  * 紧凑数字输入。
  *
  * `unit` 有值时右侧显示一个轻量单位角标（万），此时输入框接受小数点；
- * 否则只收非负整数。`gold` 是「全场最高」的金标高亮。
+ * 否则只收非负整数——准确模式就是靠不传 `unit` 同时去掉角标与小数输入。
+ * `gold` 是「全场最高」的金标高亮。
  */
 function StatFieldInput({
   label,

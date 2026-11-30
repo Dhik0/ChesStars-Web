@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from '../i18n';
 import type { CustomAccent } from '../services/themeStore';
 import { useModalFocus } from '../utils/modalFocus';
 import { useTheme } from '../utils/useTheme';
+import M3ExpressiveSlider from './M3ExpressiveSlider';
 
 /**
  * 调色盘里的可选色阶：每行一个色相，从左到右由浅到深。
@@ -61,11 +62,6 @@ interface ThemeColorSheetProps {
   current: CustomAccent;
   onSave: (accent: CustomAccent) => void;
   onClose: () => void;
-}
-
-/** 把调色盘选中的色相（固定 alpha=1 的三个通道）套用当前透明度 */
-function withAlpha(base: CustomAccent, a: number): CustomAccent {
-  return { ...base, a };
 }
 
 type PendingAction = 'close' | 'save';
@@ -201,16 +197,18 @@ export default function ThemeColorSheet({ current, onSave, onClose }: ThemeColor
             <span className="text-[13px] text-body">{t('settings.themeColorOpacity')}</span>
             <span className="text-[12px] tabular-nums text-muted">{Math.round(draft.a * 100)}%</span>
           </div>
-          <input
-            type="range"
+          <M3ExpressiveSlider
+            value={Math.round(draft.a * 100)}
             min={0}
             max={100}
             step={1}
-            value={Math.round(draft.a * 100)}
-            onChange={(e) => setDraft(withAlpha(draft, Number(e.target.value) / 100))}
-            aria-label={t('settings.themeColorOpacity')}
-            className="theme-alpha-range h-8 w-full"
-            style={{ '--range-color': previewRgb } as CSSProperties}
+            ariaLabel={t('settings.themeColorOpacity')}
+            activeTrackStyle={{
+              backgroundColor: 'transparent',
+              backgroundImage: `linear-gradient(to right, rgb(${previewRgb} / 0) 0%, rgb(${previewRgb} / 1) 100%)`,
+            }}
+            handleColor={`rgb(${previewRgb})`}
+            onChange={(next) => setDraft((prev) => ({ ...prev, a: next / 100 }))}
           />
         </div>
 

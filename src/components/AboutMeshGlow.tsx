@@ -93,11 +93,12 @@ interface Props {
   heroRef: RefObject<HTMLDivElement>;
   scrollVisibility: MutableRefObject<(visible: boolean) => void>;
   covered: boolean;
+  heroPaddingTop: string;
   children: ReactNode;
 }
 
-/** 渲染与休眠独立于 React；外层仍由 AboutView 原样处理视差和下拉。 */
-export default function AboutMeshGlow({ glowRef, heroRef, scrollVisibility, covered, children }: Props) {
+/** 渲染与休眠独立于 React；外层由 AboutView 处理滚动视差。 */
+export default function AboutMeshGlow({ glowRef, heroRef, scrollVisibility, covered, heroPaddingTop, children }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const setCovered = useRef<(value: boolean) => void>(() => {});
 
@@ -299,20 +300,26 @@ export default function AboutMeshGlow({ glowRef, heroRef, scrollVisibility, cove
 
   return (
     <>
+      {/* 外层铺到屏幕最底端（含底栏与手势条下方），绘制区仍是顶部 74dvh */}
       <div
         ref={glowRef}
         aria-hidden
-        className="about-hero-glow about-pull-layer absolute inset-x-0 top-0 h-[74dvh] w-full"
-        style={{ opacity: 1, willChange: 'opacity, transform' }}
+        className="about-hero-glow absolute inset-0 w-full"
+        style={{ opacity: 1, willChange: 'opacity' }}
       >
-        <canvas ref={canvasRef} width={WIDTH} height={HEIGHT} className="block h-full w-full" />
+        <canvas
+          ref={canvasRef}
+          width={WIDTH}
+          height={HEIGHT}
+          className="about-hero-glow-canvas block h-[74dvh] w-full"
+        />
       </div>
       <div
         ref={heroRef}
         className="about-hero absolute inset-x-0 top-0 flex flex-col items-center justify-center px-6 text-center"
         style={{
           height: '54dvh',
-          paddingTop: 'env(safe-area-inset-top, 0px)',
+          paddingTop: heroPaddingTop,
           transform: 'translate3d(0, 0, 0)',
           willChange: 'opacity, transform',
         }}

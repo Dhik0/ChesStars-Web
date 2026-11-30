@@ -6,12 +6,14 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
+  AudioLines,
   Check,
   ChevronRight,
   ChevronsUpDown,
@@ -21,41 +23,83 @@ import {
   Languages,
   Moon,
   MoonStar,
+  Music2,
   Paintbrush,
   Palette,
   RefreshCw,
-  RotateCcw,
   Search,
   SlidersHorizontal,
   Sun,
   SunMoon,
+  Timer,
   Trash2,
+  Volume1,
   Volume2,
   type LucideIcon,
 } from 'lucide-react';
 import { PageVeil } from './PageHeader';
+import M3ExpressiveSlider from './M3ExpressiveSlider';
 import Avatar from './Avatar';
-import { LANG_CHOICES, LANG_LABEL, useTranslation, type LangChoice } from '../i18n';
+import { GRADE_TONE, GradeGlyph } from './MatchReviewSheet';
+import { LANG_CHOICES, LANG_LABEL, useTranslation } from '../i18n';
 import { pullMessage } from '../i18n/format';
 import { brawlerSearchNames } from '../i18n/gameData';
 import { CLASS_COLOR, CLASS_ORDER, type BrawlerClass } from '../data/brawlerProfile';
 import { RARITY_META, RARITY_ORDER, rarityOf, type RarityKey } from '../data/rarity';
 import { getClass } from '../data/metaIndex';
 import { matchScore } from '../data/localization';
+import { GRADE_ORDER } from '../services/reviewEngine';
 import { raritySectionStyle, themeAccent } from '../utils/display';
 import {
+  REVEAL_INTERVAL_MAX,
+  REVEAL_INTERVAL_MIN,
+  REVEAL_INTERVAL_STEP,
+  SFX_VOLUME_MAX,
+  SFX_VOLUME_MIN,
+  SFX_VOLUME_STEP,
   browserPrefsStorage,
-  resetPreferences,
+  readRevealInterval,
+  readSfxVolume,
+  writeRevealInterval,
+  writeSfxVolume,
   type DisplayPrefs,
 } from '../services/prefsStore';
 import type { MetaSnapshot, PullResult } from '../services/metaStore';
 import type { ThemeMode } from '../services/themeStore';
-import { isSfxMuted, setSfxMuted } from '../services/reviewSfx';
+import {
+  REVIEW_SOUND_PRESETS,
+  isSfxMuted,
+  previewCustomSfx,
+  previewReviewSound,
+  readReviewSound,
+  setReviewSound,
+  setSfxMuted,
+  type ReviewSoundId,
+} from '../services/reviewSfx';
+import {
+  CUSTOM_SFX_RATINGS,
+  clearCustomSfx,
+  customSfxCount,
+  customSfxRecords,
+  deleteCustomSfx,
+  ensureCustomSfxLoaded,
+  saveCustomSfx,
+  subscribeCustomSfx,
+  type RatingId,
+} from '../services/customSfxStore';
 import { useTheme } from '../utils/useTheme';
-import { SWIPE_BACK_EASE, SWIPE_BACK_MS, useSwipeBack } from '../utils/useSwipeBack';
+import {
+  SWIPE_BACK_EASE,
+  SWIPE_BACK_MIN_SCALE,
+  SWIPE_BACK_MS,
+  SWIPE_BACK_RADIUS_PX,
+  SWIPE_BACK_SETTLE_MS,
+  useSwipeBack,
+  visualOffset,
+} from '../utils/useSwipeBack';
 
-/** 「设置」页里四个推入式二级子页 */
-export type SettingsPage = 'appearance' | 'draft' | 'data' | 'blocked';
+/** 「设置」页里四个推入式二级子页（`custom-sfx` 是 BP 与复盘设置下的三级子页） */
+export type SettingsPage = 'appearance' | 'draft' | 'data' | 'blocked' | 'custom-sfx';
 
 interface SettingsViewProps {
   snapshot: MetaSnapshot;
@@ -70,6 +114,15 @@ interface SettingsViewProps {
 interface SettingsSubpageProps {
   page: SettingsPage;
   onBack: () => void;
+  /**
+   * 退场开始的瞬间通知上层：此刻子页仍整屏覆盖，
+   * 上层可以趁机把底层主界面的左移偏移收回去，露出来的就是完整居中的主页。
+   */
+  onCloseStart: () => void;
+  /** 子页在栈里的深度：0 = 紧贴设置主页，数值越大越靠上（决定 z-index） */
+  depth: number;
+  /** 是否是最顶层子页：只有它能接管右滑返回，下层一律禁用 */
+  enabled: boolean;
   snapshot: MetaSnapshot;
   onPull: () => Promise<PullResult>;
   displayPrefs: DisplayPrefs;
@@ -106,6 +159,7 @@ const SUBPAGE_TITLE_KEY: Record<SettingsPage, string> = {
   draft: 'settings.pageDraft',
   data: 'settings.pageData',
   blocked: 'settings.draftBlocked',
+  'custom-sfx': 'settings.sfxCustomTitle',
 };
 
 /* ------------------------------------------------------------------ *
@@ -118,6 +172,9 @@ const SUBPAGE_TITLE_KEY: Record<SettingsPage, string> = {
  */
 const ROW_BASE = 'flex w-full min-h-[64px] items-center gap-3.5 px-4 py-3.5 text-left';
 
+/** 行内次要按钮（自定义音效的导入 / 试听 / 删除）：36px 高，横向热区补足 48px */
+const ROW_ACTION = 'flex h-9 shrink-0 items-center rounded-[12px] px-2.5 text-[12.5px] font-medium active:bg-press';
+
 /** 分段卡片里的一行导航入口：每行独立成卡（.m3-item） */
 function ListRow({
   icon,
@@ -126,6 +183,7 @@ function ListRow({
   onClick,
   trailing,
   rowRef,
+  disabled = false,
 }: {
   icon?: ReactNode;
   title: string;
@@ -133,9 +191,17 @@ function ListRow({
   onClick?: () => void;
   trailing?: ReactNode;
   rowRef?: RefObject<HTMLButtonElement>;
+  /** 上级开关关闭时整行置灰且不响应（如音效预设跟随复盘音效总开关） */
+  disabled?: boolean;
 }) {
   return (
-    <button type="button" ref={rowRef} onClick={onClick} className={`m3-item ${ROW_BASE}`}>
+    <button
+      type="button"
+      ref={rowRef}
+      onClick={onClick}
+      disabled={disabled}
+      className={`m3-item ${ROW_BASE} ${disabled ? 'pointer-events-none opacity-50' : ''}`}
+    >
       {icon && <span className="list-icon">{icon}</span>}
       <span className="min-w-0 flex-1">
         <span className="list-title truncate">{title}</span>
@@ -226,6 +292,62 @@ function ToggleRow({
   );
 }
 
+/**
+ * 数值行：标题 + 右侧当前值，滑块占满下方整行（音量 / 得分展示间隔共用）。
+ *
+ * 拖动过程只上报数值（实时写盘），松手（指针抬起 / 方向键松开）才走 `onRelease`——
+ * 音量靠它在松手时试听一次，否则拖动全程会按 input 事件高频重叠播放同一段声音。
+ * 滑块自己吃掉触摸事件，移动端横向拖动不会被侧滑返回当成返回手势。
+ */
+function SliderRow({
+  icon,
+  title,
+  value,
+  min,
+  max,
+  step,
+  formatValue,
+  disabled = false,
+  onChange,
+  onRelease,
+}: {
+  icon: ReactNode;
+  title: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  /** 右侧当前值的显示格式（`92%` / `0.8s`） */
+  formatValue: (value: number) => string;
+  disabled?: boolean;
+  onChange: (next: number) => void;
+  onRelease?: (next: number) => void;
+}) {
+  return (
+    <div className={`m3-item ${disabled ? 'opacity-50' : ''}`}>
+      <div className={ROW_BASE}>
+        <span className="list-icon">{icon}</span>
+        <span className="min-w-0 flex-1">
+          <span className="list-title truncate">{title}</span>
+        </span>
+        <span className="list-trailing tabular-nums">{formatValue(value)}</span>
+      </div>
+      <div className="px-4 pb-3.5">
+        <M3ExpressiveSlider
+          value={value}
+          min={min}
+          max={max}
+          step={step}
+          disabled={disabled}
+          ariaLabel={title}
+          onChange={onChange}
+          onRelease={onRelease}
+        />
+      </div>
+    </div>
+  );
+}
+
 /** 分段组合卡片组：小标题恒在组上方 10px，组内每行独立成卡 */
 function Group({
   label,
@@ -293,19 +415,135 @@ function ClassChip({
  * 锚定悬浮语言选单
  * ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ *
+ * 锚定悬浮选单（语言 / 音效预设共用同一套状态机与视觉）
+ * ------------------------------------------------------------------ */
+
 /** placement 决定卷轴从锚点的哪一侧揭开，由触发行在视口里的剩余空间算出 */
 type MenuAnchor = { left: number; top: number; placement: 'up' | 'down' };
 
-function LanguageMenu({
+/** 浮层宽度与锚点间距：语言选单与音效预设共用同一套尺寸 */
+const MENU_WIDTH = 248;
+const MENU_GAP = 8;
+/** 退场卷轴 170ms，多留一帧再卸载 DOM */
+const MENU_EXIT_MS = 180;
+/** 语言选单 4 项的实测高度（用于决定向上还是向下弹） */
+const LANG_MENU_HEIGHT = 208;
+/** 按项数估算浮层高度：单项约 56px，加上下内边距 */
+const menuHeightFor = (count: number) => count * 56 + 16;
+
+/**
+ * 锚定浮层的开关状态机（语言选单 / 音效预设共用）。
+ *
+ * 外层只持有「开 / 关」，锚点计算、退场定时器与卸载时机都在这里，
+ * 保证点外部、滚动、返回键这些关闭路径都能播完反向卷轴再卸载。
+ */
+function useAnchoredMenu(open: boolean, onOpenChange: (open: boolean) => void) {
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  const [mounted, setMounted] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<number | null>(null);
+
+  /** 按触发行的位置决定向上 / 向下弹，并夹在视口内 */
+  const openAt = (row: HTMLElement | null, height: number) => {
+    const rect = row?.getBoundingClientRect();
+    if (!rect) {
+      setAnchor({ left: 20, top: 120, placement: 'down' });
+      onOpenChange(true);
+      return;
+    }
+    const left = Math.max(
+      12,
+      Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - 12),
+    );
+    const spaceBelow = window.innerHeight - rect.bottom;
+    // 下方放不下且上方更宽裕时向上弹，否则向下弹
+    const placement: MenuAnchor['placement'] =
+      spaceBelow < height + MENU_GAP && rect.top > spaceBelow ? 'up' : 'down';
+    const top =
+      placement === 'up'
+        ? Math.max(12, rect.top - height - MENU_GAP)
+        : Math.max(12, Math.min(rect.bottom + MENU_GAP, window.innerHeight - height - 12));
+    setAnchor({ left, top, placement });
+    onOpenChange(true);
+  };
+
+  /** 选单内部触发的关闭：先切退场态，再让外层状态翻转 */
+  const requestClose = () => {
+    setClosing(true);
+    onOpenChange(false);
+  };
+
+  /**
+   * open 由外层持有（Esc / 返回键也会直接改它），
+   * 所以这里按 prop 滞后一帧卸载，保证所有关闭路径都能播完反向卷轴。
+   */
+  useEffect(() => {
+    if (open) {
+      if (closeTimer.current !== null) {
+        window.clearTimeout(closeTimer.current);
+        closeTimer.current = null;
+      }
+      setClosing(false);
+      setMounted(true);
+      return;
+    }
+    if (!mounted) return;
+    setClosing(true);
+    closeTimer.current = window.setTimeout(() => {
+      setMounted(false);
+      setClosing(false);
+      setAnchor(null);
+      closeTimer.current = null;
+    }, MENU_EXIT_MS);
+  }, [open, mounted]);
+
+  useEffect(
+    () => () => {
+      if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+    },
+    [],
+  );
+
+  /** 列表滚动 / 窗口变化时收起选单，避免悬浮层停在错误的锚点 */
+  useEffect(() => {
+    if (!open) return;
+    const close = () => onOpenChange(false);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, { capture: true });
+    };
+  }, [open, onOpenChange]);
+
+  return { anchor, mounted, closing, openAt, requestClose };
+}
+
+interface MenuEntry {
+  key: string;
+  label: string;
+  active: boolean;
+  onSelect: () => void;
+}
+
+/**
+ * M3 圆角浮层选单：遮罩、定位、投影与卷轴动效完全同一套。
+ * 选项由调用方给，这里不关心业务——新增音效预设不需要动这段。
+ */
+function AnchoredMenu({
   anchor,
   closing,
+  ariaLabel,
+  items,
   onClose,
 }: {
   anchor: MenuAnchor;
   closing: boolean;
+  ariaLabel: string;
+  items: readonly MenuEntry[];
   onClose: () => void;
 }) {
-  const { t, langChoice, setLangChoice } = useTranslation();
   const up = anchor.placement === 'up';
   const panelMotion = up
     ? closing
@@ -314,11 +552,6 @@ function LanguageMenu({
     : closing
       ? 'lang-menu-down-out'
       : 'lang-menu-down-in';
-
-  const choose = (choice: LangChoice) => {
-    setLangChoice(choice);
-    onClose();
-  };
 
   return createPortal(
     <>
@@ -343,7 +576,7 @@ function LanguageMenu({
       >
         <div
           role="menu"
-          aria-label={t('settings.language')}
+          aria-label={ariaLabel}
           aria-hidden={closing || undefined}
           className={`${panelMotion} rounded-[20px] border border-line-strong/40 p-1.5`}
           style={{
@@ -351,25 +584,21 @@ function LanguageMenu({
             backgroundColor: 'var(--menu-bg)',
           }}
         >
-          {LANG_CHOICES.map((choice) => {
-            const active = choice === langChoice;
-            const label = choice === 'system' ? t('settings.languageSystem') : LANG_LABEL[choice];
-            return (
-              <button
-                key={choice}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                onClick={() => choose(choice)}
-                className={`flex w-full items-center gap-2 rounded-[14px] px-5 py-3.5 text-left text-[16px] font-medium transition-colors active:bg-white/[0.06] ${
-                  active ? 'text-[color:var(--menu-selected-fg)]' : 'text-body'
-                }`}
-              >
-                <span className="min-w-0 flex-1 truncate">{label}</span>
-                {active && <Check size={18} strokeWidth={2.6} className="shrink-0" />}
-              </button>
-            );
-          })}
+          {items.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitemradio"
+              aria-checked={item.active}
+              onClick={item.onSelect}
+              className={`flex w-full items-center gap-2 rounded-[14px] px-5 py-3.5 text-left text-[16px] font-medium transition-colors active:bg-white/[0.06] ${
+                item.active ? 'text-[color:var(--menu-selected-fg)]' : 'text-body'
+              }`}
+            >
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+              {item.active && <Check size={18} strokeWidth={2.6} className="shrink-0" />}
+            </button>
+          ))}
         </div>
       </div>
     </>,
@@ -395,91 +624,24 @@ export default function SettingsView({
   onLanguageOpenChange,
   onOpenPage,
 }: SettingsViewProps) {
-  const { t, lang } = useTranslation();
+  const { t, lang, langChoice, setLangChoice } = useTranslation();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const langRowRef = useRef<HTMLButtonElement | null>(null);
-  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
-  /** 关闭时先留一帧播放反向卷轴，约 180ms 后再真正卸载 */
-  const [menuMounted, setMenuMounted] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const closeTimer = useRef<number | null>(null);
+  const langMenu = useAnchoredMenu(languageOpen, onLanguageOpenChange);
 
   /** 数据行的副标题：只回答「数据是哪天的」 */
   const dataSummary = `${t('settings.dataDate')} ${snapshot.dataDate ?? t('settings.unknown')}`;
 
-  const openLanguage = () => {
-    const row = langRowRef.current;
-    const width = 248;
-    const height = 208;
-    const gap = 8;
-    const rect = row?.getBoundingClientRect();
-    if (!rect) {
-      setAnchor({ left: 20, top: 120, placement: 'down' });
-      onLanguageOpenChange(true);
-      return;
-    }
-    const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
-    const spaceBelow = window.innerHeight - rect.bottom;
-    // 下方放不下且上方更宽裕时向上弹，否则向下弹
-    const placement: MenuAnchor['placement'] =
-      spaceBelow < height + gap && rect.top > spaceBelow ? 'up' : 'down';
-    const top =
-      placement === 'up'
-        ? Math.max(12, rect.top - height - gap)
-        : Math.max(12, Math.min(rect.bottom + gap, window.innerHeight - height - 12));
-    setAnchor({ left, top, placement });
-    onLanguageOpenChange(true);
-  };
-
-  /** 选单内部触发的关闭：先切退场态，再让外层状态翻转 */
-  const requestClose = () => {
-    setClosing(true);
-    onLanguageOpenChange(false);
-  };
-
-  /**
-   * languageOpen 由外层持有（Esc / 返回键也会直接改它），
-   * 所以这里按 prop 滞后 180ms 卸载，保证所有关闭路径都能播完反向卷轴。
-   */
-  useEffect(() => {
-    if (languageOpen) {
-      if (closeTimer.current !== null) {
-        window.clearTimeout(closeTimer.current);
-        closeTimer.current = null;
-      }
-      setClosing(false);
-      setMenuMounted(true);
-      return;
-    }
-    if (!menuMounted) return;
-    setClosing(true);
-    closeTimer.current = window.setTimeout(() => {
-      setMenuMounted(false);
-      setClosing(false);
-      setAnchor(null);
-      closeTimer.current = null;
-    }, 180);
-  }, [languageOpen, menuMounted]);
-
-  useEffect(
-    () => () => {
-      if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+  /** 语言选单选项：当前项右侧显示对勾，选中即切换并收起 */
+  const langItems: MenuEntry[] = LANG_CHOICES.map((choice) => ({
+    key: choice,
+    label: choice === 'system' ? t('settings.languageSystem') : LANG_LABEL[choice],
+    active: choice === langChoice,
+    onSelect: () => {
+      setLangChoice(choice);
+      langMenu.requestClose();
     },
-    [],
-  );
-
-  /** 列表滚动 / 窗口变化时收起选单，避免悬浮层停在错误的锚点 */
-  useEffect(() => {
-    if (!languageOpen) return;
-    const close = () => onLanguageOpenChange(false);
-    const scroller = scrollRef.current;
-    window.addEventListener('resize', close);
-    scroller?.addEventListener('scroll', close, { passive: true });
-    return () => {
-      window.removeEventListener('resize', close);
-      scroller?.removeEventListener('scroll', close);
-    };
-  }, [languageOpen, onLanguageOpenChange]);
+  }));
 
   return (
     <div
@@ -513,7 +675,7 @@ export default function SettingsView({
             rowRef={langRowRef}
             icon={<Languages size={22} />}
             title={t('settings.language')}
-            onClick={openLanguage}
+            onClick={() => langMenu.openAt(langRowRef.current, LANG_MENU_HEIGHT)}
             trailing={
               <span className="list-trailing">
                 {LANG_LABEL[lang]}
@@ -531,8 +693,14 @@ export default function SettingsView({
       </div>
 
       <PageVeil />
-      {menuMounted && anchor && (
-        <LanguageMenu anchor={anchor} closing={closing} onClose={requestClose} />
+      {langMenu.mounted && langMenu.anchor && (
+        <AnchoredMenu
+          anchor={langMenu.anchor}
+          closing={langMenu.closing}
+          ariaLabel={t('settings.language')}
+          items={langItems}
+          onClose={langMenu.requestClose}
+        />
       )}
     </div>
   );
@@ -631,6 +799,11 @@ function AppearancePage({ onOpenThemeColor }: Pick<SettingsSubpageProps, 'onOpen
   );
 }
 
+/** 按 ID 取内置音效预设：ID 来自注册表推导的联合类型，这里只给 TS 一个兜底 */
+function soundPresetOf(id: ReviewSoundId) {
+  return REVIEW_SOUND_PRESETS.find((preset) => preset.id === id) ?? REVIEW_SOUND_PRESETS[0];
+}
+
 function DraftPage({
   displayPrefs,
   onDisplayPrefsChange,
@@ -641,11 +814,68 @@ function DraftPage({
 }) {
   const { t } = useTranslation();
   const [sfxOn, setSfxOn] = useState(() => !isSfxMuted());
+  /** 当前选中的音效预设（读取时已把非法值回退成默认项） */
+  const [soundId, setSoundId] = useState<ReviewSoundId>(() => readReviewSound());
+  /** 音效音量（0~100）：与静音 / 预设同一条本地存储路径，不走 App 的偏好下传 */
+  const [volume, setVolume] = useState(() => readSfxVolume(browserPrefsStorage()));
+  /** 复盘逐个揭晓的间隔（秒）：同一套本地存储路径，复盘弹窗每次打开现读 */
+  const [revealInterval, setRevealInterval] = useState(() =>
+    readRevealInterval(browserPrefsStorage()),
+  );
+  const [presetOpen, setPresetOpen] = useState(false);
+  const presetRowRef = useRef<HTMLButtonElement | null>(null);
+  const presetMenu = useAnchoredMenu(presetOpen, setPresetOpen);
+
+  /** 已配置自定义音频的评级数量：跟随存储快照刷新，从三级页返回时即时对齐 */
+  const customCount = useSyncExternalStore(subscribeCustomSfx, customSfxCount, customSfxCount);
+
+  // 进页面就把记录读进内存：行右侧的计数读这份快照
+  useEffect(() => {
+    void ensureCustomSfxLoaded();
+  }, []);
 
   const toggleSfx = (next: boolean) => {
     setSfxOn(next);
     setSfxMuted(!next);
+    // 总开关关掉后选单不该继续浮在上面（这一行本身也已置灰）
+    if (!next) setPresetOpen(false);
   };
+
+  const soundLabel = t(soundPresetOf(soundId).labelKey);
+
+  const selectSound = (id: ReviewSoundId) => {
+    setSoundId(id);
+    setReviewSound(id);
+    // 选中即试听一次，不用等下一局复盘才知道换了声音
+    previewReviewSound(id);
+    presetMenu.requestClose();
+  };
+
+  /** 拖动即落盘：数值与持久化同步，播放侧每次现读，松手试听就已是新音量 */
+  const changeVolume = (next: number) => {
+    setVolume(next);
+    writeSfxVolume(browserPrefsStorage(), next);
+  };
+
+  /** 松手试听一次当前预设；音量为 0 或总开关关闭时不出声 */
+  const previewVolume = (next: number) => {
+    if (!sfxOn || next <= 0) return;
+    previewReviewSound(soundId);
+  };
+
+  /** 拖动即落盘：复盘弹窗下次打开就按新间隔揭晓 */
+  const changeRevealInterval = (next: number) => {
+    setRevealInterval(next);
+    writeRevealInterval(browserPrefsStorage(), next);
+  };
+
+  /** 选项直接由注册表生成：新增内置音效不需要改这段 UI */
+  const presetItems: MenuEntry[] = REVIEW_SOUND_PRESETS.map((preset) => ({
+    key: preset.id,
+    label: t(preset.labelKey),
+    active: preset.id === soundId,
+    onSelect: () => selectSound(preset.id),
+  }));
 
   return (
     <>
@@ -667,6 +897,17 @@ function DraftPage({
           checked={displayPrefs.hideBlocked}
           onChange={(hideBlocked) => onDisplayPrefsChange({ ...displayPrefs, hideBlocked })}
         />
+        {/* 得分展示间隔：逐个揭晓评级的节奏，复盘弹窗每次打开现读 */}
+        <SliderRow
+          icon={<Timer size={22} />}
+          title={t('settings.revealInterval')}
+          value={revealInterval}
+          min={REVEAL_INTERVAL_MIN}
+          max={REVEAL_INTERVAL_MAX}
+          step={REVEAL_INTERVAL_STEP}
+          formatValue={(value) => `${value.toFixed(1)}s`}
+          onChange={changeRevealInterval}
+        />
       </Group>
 
       <Group label={t('settings.draftSectionReview')}>
@@ -676,8 +917,214 @@ function DraftPage({
           checked={sfxOn}
           onChange={toggleSfx}
         />
+        {/* 音效预设：与「语言」同款右侧当前值 + 双箭头，点击弹同款浮层选单 */}
+        <ListRow
+          rowRef={presetRowRef}
+          icon={<Music2 size={22} />}
+          title={t('settings.sfxPreset')}
+          onClick={() =>
+            presetMenu.openAt(presetRowRef.current, menuHeightFor(REVIEW_SOUND_PRESETS.length))
+          }
+          disabled={!sfxOn}
+          trailing={
+            <span className="list-trailing">
+              {soundLabel}
+              <ChevronsUpDown size={16} className="text-accent" />
+            </span>
+          }
+        />
+        {/* 音效音量：夹在预设与自定义之间，跟随上方总开关禁用 */}
+        <SliderRow
+          icon={<Volume1 size={22} />}
+          title={t('settings.sfxVolume')}
+          value={volume}
+          min={SFX_VOLUME_MIN}
+          max={SFX_VOLUME_MAX}
+          step={SFX_VOLUME_STEP}
+          formatValue={(value) => `${value}%`}
+          disabled={!sfxOn}
+          onChange={changeVolume}
+          onRelease={previewVolume}
+        />
+        {/* 自定义音效：按评级分别导入，右侧显示已配置数量，点进三级页 */}
+        <ListRow
+          icon={<AudioLines size={22} />}
+          title={t('settings.sfxCustomTitle')}
+          onClick={() => onOpenPage('custom-sfx')}
+          disabled={!sfxOn}
+          trailing={
+            <span className="list-trailing">
+              {customCount}/{CUSTOM_SFX_RATINGS.length}
+              <ChevronRight size={18} className="text-faint" />
+            </span>
+          }
+        />
       </Group>
+
+      {presetMenu.mounted && presetMenu.anchor && (
+        <AnchoredMenu
+          anchor={presetMenu.anchor}
+          closing={presetMenu.closing}
+          ariaLabel={t('settings.sfxPreset')}
+          items={presetItems}
+          onClose={presetMenu.requestClose}
+        />
+      )}
     </>
+  );
+}
+
+/**
+ * 自定义音效（三级子页）：9 个复盘评级各存一段本地音频。
+ *
+ * 顶部与「批量屏蔽」同布局：已配置计数 + 清空全部（无配置时禁用）；
+ * 下方按评级顺序一行一档——未配置显示「跟随预设」+ 导入，已配置显示文件名 + 试听 / 删除，
+ * 点行内其他区域即重新选择文件替换。文件只落本地，单条上限 5MB。
+ */
+function CustomSfxPage() {
+  const { t } = useTranslation();
+  /** 记录快照：导入 / 删除 / 清空后由存储层整体替换，这里直接渲染 */
+  const records = useSyncExternalStore(subscribeCustomSfx, customSfxRecords, customSfxRecords);
+  const [notice, setNotice] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  /** 这次文件选择是给哪个评级用的（一个隐藏 input 服务全部 9 行） */
+  const pendingRef = useRef<RatingId | null>(null);
+
+  useEffect(() => {
+    void ensureCustomSfxLoaded();
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  /** 唤起系统文件选择器（桌面浏览器与 Android WebView 都由系统接管） */
+  const openPicker = (ratingId: RatingId) => {
+    pendingRef.current = ratingId;
+    try {
+      fileInputRef.current?.click();
+    } catch {
+      /* 环境不支持文件选择：静默忽略，保持当前状态 */
+    }
+  };
+
+  /** 用户选完文件：校验 → 落库 → 立即试听一次 */
+  const applyFile = async (file: File | undefined) => {
+    const ratingId = pendingRef.current;
+    pendingRef.current = null;
+    if (!file || !ratingId) return;
+    const result = await saveCustomSfx(ratingId, file);
+    if (!result.ok) {
+      setNotice(
+        t(result.reason === 'too-large' ? 'settings.sfxCustomTooLarge' : 'settings.sfxCustomFailed'),
+      );
+      return;
+    }
+    setNotice(null);
+    previewCustomSfx(ratingId);
+  };
+
+  const count = records.size;
+
+  return (
+    <div className="space-y-3">
+      <div className="m3-group">
+        <div className="m3-item flex min-h-[64px] items-center gap-3 px-4 py-3.5">
+          <span className="min-w-0 flex-1 text-[15px] font-medium text-body">
+            {t('settings.sfxCustomConfigured', { n: count })}
+          </span>
+          <button
+            type="button"
+            disabled={count === 0}
+            onClick={() => void clearCustomSfx()}
+            className="flex h-10 shrink-0 items-center gap-1.5 rounded-[14px] bg-raised px-3 text-[13px] font-medium text-body active:bg-press disabled:opacity-40"
+          >
+            <Trash2 size={15} />
+            {t('settings.blockedClearAll')}
+          </button>
+        </div>
+      </div>
+
+      <div className="m3-group">
+        {GRADE_ORDER.map((grade) => {
+          const record = records.get(grade) ?? null;
+          return (
+            <div key={grade} className="m3-item flex min-h-[64px] items-center gap-2 px-4 py-2.5">
+              {/* 行主体（图标 / 名称 / 文件名）：点一下即选择或替换文件 */}
+              <button
+                type="button"
+                onClick={() => openPicker(grade)}
+                className="flex min-w-0 flex-1 items-center gap-3 text-left"
+              >
+                <span
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${GRADE_TONE[grade]}`}
+                >
+                  <GradeGlyph grade={grade} size={13} />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[16px] font-medium text-body">
+                  {t(`review.grade.${grade}`)}
+                </span>
+                {record && (
+                  <span className="max-w-[76px] shrink-0 truncate text-[12.5px] text-muted">
+                    {record.fileName}
+                  </span>
+                )}
+              </button>
+
+              {record ? (
+                <span className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => previewCustomSfx(grade)}
+                    className={`${ROW_ACTION} text-accent`}
+                  >
+                    {t('settings.sfxCustomPreview')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteCustomSfx(grade)}
+                    className={`${ROW_ACTION} text-danger`}
+                  >
+                    {t('settings.sfxCustomDelete')}
+                  </button>
+                </span>
+              ) : (
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <span className="text-[12.5px] text-subtle">
+                    {t('settings.sfxCustomFollowPreset')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openPicker(grade)}
+                    className={`${ROW_ACTION} text-accent`}
+                  >
+                    {t('settings.sfxCustomImport')}
+                  </button>
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {notice && <p className="px-1 text-[12px] leading-snug text-danger">{notice}</p>}
+
+      {/* 隐藏的原生文件选择器：桌面浏览器与 Capacitor Android WebView 共用 */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          // 清空 value：同一个文件再选一次也能触发 change
+          event.target.value = '';
+          void applyFile(file);
+        }}
+      />
+    </div>
   );
 }
 
@@ -859,7 +1306,6 @@ function DataPage({ snapshot, onPull }: Pick<SettingsSubpageProps, 'snapshot' | 
   const { t, lang, num, tier } = useTranslation();
   const [pulling, setPulling] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
 
   const tierText = (() => {
     const min = snapshot.meta.min_tier;
@@ -873,14 +1319,6 @@ function DataPage({ snapshot, onPull }: Pick<SettingsSubpageProps, 'snapshot' | 
     const res = await onPull();
     setMessage({ ok: res.ok, text: pullMessage(res, t, num) });
     setPulling(false);
-  };
-
-  const handleReset = () => {
-    resetPreferences(browserPrefsStorage());
-    setConfirmReset(false);
-    setMessage({ ok: true, text: t('settings.resetDone') });
-    // 偏好分别住在主题单例、i18n 上下文与组件 state 里，刷新是最稳的一条同步路径
-    window.setTimeout(() => window.location.reload(), 700);
   };
 
   return (
@@ -939,50 +1377,39 @@ function DataPage({ snapshot, onPull }: Pick<SettingsSubpageProps, 'snapshot' | 
           {message.text}
         </p>
       )}
-
-      <h2 className="section-label mt-8">{t('settings.resetSection')}</h2>
-      <div className="m3-group">
-        <ListRow
-          icon={<RotateCcw size={22} />}
-          title={t('settings.reset')}
-          onClick={() => setConfirmReset(true)}
-          trailing={<ChevronRight size={20} className="shrink-0 text-faint" />}
-        />
-        {confirmReset && (
-          <div className="m3-item flex min-h-[64px] items-center gap-2 px-4 py-3.5">
-            <span className="min-w-0 flex-1 text-[13px] leading-snug text-body">
-              {t('settings.resetConfirmHint')}
-            </span>
-            <button
-              type="button"
-              onClick={() => setConfirmReset(false)}
-              className="h-10 shrink-0 rounded-[14px] bg-raised px-3 text-[13px] font-medium text-body active:bg-press"
-            >
-              {t('settings.resetCancel')}
-            </button>
-            <button
-              type="button"
-              onClick={handleReset}
-              className="bg-accent text-accent-on h-10 shrink-0 rounded-[14px] px-3 text-[13px] font-medium active:opacity-80"
-            >
-              {t('settings.resetConfirm')}
-            </button>
-          </div>
-        )}
-      </div>
     </>
   );
 }
 
 /**
+ * 把文档级横向滚动位置归零。
+ *
+ * 子页进出场全程走离屏 translateX，只要浏览器据此把 scrollLeft 改成非 0，
+ * 整个面板就会整体左移、右侧露出一条底衬。进 / 出各归零一次，杜绝累积。
+ */
+function resetDocumentScroll(): void {
+  const root = document.documentElement;
+  if (root.scrollLeft !== 0) root.scrollLeft = 0;
+  const body = document.body;
+  if (body.scrollLeft !== 0) body.scrollLeft = 0;
+}
+
+/**
  * 推入式二级子页：整屏从右侧滑入，底层设置页左移压暗。
  * 返回箭头 / 跟手右滑都用同一条 260ms 曲线；松手越过 30% 屏宽即弹出返回。
+ *
+ * 支持栈式叠放：`depth` 决定压在第几层（z-index 递增），`enabled` 只给最顶层。
+ * 从「BP 与复盘设置」推入「批量屏蔽」/「自定义音效」时下层保持挂载，返回只弹出顶层——
+ * 下层既不重播入场动画，也不会在退场过程中露出设置主页。
  */
 export const SettingsSubpage = forwardRef<{ requestClose: () => void }, SettingsSubpageProps>(
   function SettingsSubpage(
     {
       page,
       onBack,
+      onCloseStart,
+      depth,
+      enabled,
       snapshot,
       onPull,
       displayPrefs,
@@ -999,11 +1426,15 @@ export const SettingsSubpage = forwardRef<{ requestClose: () => void }, Settings
     const pageRef = useRef<HTMLDivElement | null>(null);
     const scrimRef = useRef<HTMLDivElement | null>(null);
     const closeTimer = useRef<number | null>(null);
+    /** 退场已经开始：防重入锁，一次返回只播一次退场、只调一次 onBack */
+    const closing = useRef(false);
     const finished = useRef(false);
 
     const commitClose = useCallback(() => {
       if (finished.current) return;
       finished.current = true;
+      // 卸载前再归零一次：返回之后文档不该残留任何横向滚动
+      resetDocumentScroll();
       onBack();
     }, [onBack]);
 
@@ -1014,38 +1445,74 @@ export const SettingsSubpage = forwardRef<{ requestClose: () => void }, Settings
       [],
     );
 
-    /** 返回箭头 / 返回键 / Escape：整块滑出右侧后再让 App 卸载子页 */
+    /**
+     * 返回箭头 / 返回键 / Escape：整块滑出右侧后再让 App 卸载子页。
+     *
+     * 入场动画 `.animate-subpage-in` 和退场过渡写的是同一个 transform，
+     * 直接摘掉动画会让元素先跳回 translateX(0)，视觉上就是一次「闪回」。
+     * 所以先把当前可见位移冻结成内联起点、强制一次回流，再切成退场过渡：
+     * 起点与终点分属两帧，过渡必然从头播，且终态一直保持到卸载。
+     *
+     * 退场形态与手势提交时一致（缩小 + 撑起圆角），从返回键退出和从边缘划回来
+     * 是同一种「卡片被剥离」的观感，不会因为入口不同而出现两套动画。
+     */
     const requestClose = () => {
-      if (finished.current) return;
+      if (closing.current || finished.current) return;
+      closing.current = true;
+      resetDocumentScroll();
+      // 子页此刻仍整屏覆盖，先把底层偏移收回去，这次位移不会被看见
+      onCloseStart();
+
       const pageEl = pageRef.current;
       const scrim = scrimRef.current;
-      const easing = `transform ${SWIPE_BACK_MS}ms ${SWIPE_BACK_EASE}`;
+      const easing = SWIPE_BACK_EASE;
       if (pageEl) {
+        const start = visualOffset(pageEl);
         pageEl.style.animation = 'none';
-        pageEl.style.transition = easing;
-        pageEl.style.transform = 'translate3d(100%, 0, 0)';
+        pageEl.style.transition = 'none';
+        pageEl.style.willChange = 'transform, border-radius';
+        pageEl.style.transform = `translate3d(${start}px, 0, 0) scale(1)`;
+        // 强制回流：让上面这个起点成为过渡的真实起始值
+        void pageEl.offsetWidth;
+        pageEl.style.transition = `transform ${SWIPE_BACK_MS}ms ${easing}, border-radius ${SWIPE_BACK_MS}ms ${easing}`;
+        pageEl.style.transform = `translate3d(100%, 0, 0) scale(${SWIPE_BACK_MIN_SCALE})`;
+        pageEl.style.borderRadius = `${SWIPE_BACK_RADIUS_PX}px`;
+        // 退场期间不再接受点击 / 手势，避免半路打断过渡
+        pageEl.style.pointerEvents = 'none';
       }
       if (scrim) {
-        scrim.style.transition = `opacity ${SWIPE_BACK_MS}ms ${SWIPE_BACK_EASE}`;
+        scrim.style.transition = `opacity ${SWIPE_BACK_MS}ms ${easing}, backdrop-filter ${SWIPE_BACK_MS}ms ${easing}`;
         scrim.style.opacity = '0';
+        scrim.style.backdropFilter = 'blur(0px)';
+        scrim.style.setProperty('-webkit-backdrop-filter', 'blur(0px)');
       }
-      closeTimer.current = window.setTimeout(commitClose, SWIPE_BACK_MS);
+      // 比过渡多留一帧再卸载，终态一直保持到组件卸载
+      closeTimer.current = window.setTimeout(commitClose, SWIPE_BACK_SETTLE_MS);
     };
 
     /** App 的返回键 / Escape 走同一条路径，避免绕过退场直接卸载 */
     const closeRef = useRef(requestClose);
     closeRef.current = requestClose;
-    useImperativeHandle(ref, () => ({ requestClose: () => closeRef.current() }), []);
+    // 栈式叠放时 ref 只在最顶层挂载：层级变化要重新注册，否则返回键会打到已弹出的那一层
+    useImperativeHandle(ref, () => ({ requestClose: () => closeRef.current() }), [ref]);
 
     const swipeHandlers = useSwipeBack({
-      enabled: true,
+      enabled,
       pageRef,
       scrimRef,
+      onCloseStart,
       onBack: commitClose,
     });
 
     return (
-      <div className="absolute inset-0 z-40">
+      <div
+        className="subpage-layer"
+        style={{ zIndex: 40 + depth }}
+      >
+        {/*
+          遮罩在子页下方：预测性返回时由 useSwipeBack 按进度写 opacity 与
+          backdrop-filter，起手时虚化压暗、拉满进度时前一级页面完全清晰。
+        */}
         <div
           ref={scrimRef}
           className="absolute inset-0 bg-black/45"
@@ -1055,7 +1522,7 @@ export const SettingsSubpage = forwardRef<{ requestClose: () => void }, Settings
         />
         <div
           ref={pageRef}
-          className="absolute inset-0 flex flex-col bg-app animate-subpage-in"
+          className="subpage-surface absolute inset-0 flex flex-col bg-app animate-subpage-in"
           style={{ touchAction: 'pan-y' }}
           {...swipeHandlers}
         >
@@ -1089,6 +1556,7 @@ export const SettingsSubpage = forwardRef<{ requestClose: () => void }, Settings
                 onApplyBlockedIds={onApplyBlockedIds}
               />
             )}
+            {page === 'custom-sfx' && <CustomSfxPage />}
             {page === 'data' && <DataPage snapshot={snapshot} onPull={onPull} />}
           </div>
           <PageVeil />

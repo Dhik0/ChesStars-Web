@@ -97,12 +97,6 @@ describe('词库结构', () => {
       'settings.draftBlockedCount',
       'settings.draftHideBlocked',
       'settings.draftSfx',
-      'settings.resetSection',
-      'settings.reset',
-      'settings.resetConfirmHint',
-      'settings.resetConfirm',
-      'settings.resetCancel',
-      'settings.resetDone',
     ];
     for (const key of keys) {
       for (const lang of LANGS) {

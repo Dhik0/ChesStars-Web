@@ -36,16 +36,14 @@ export default {
         danger: 'rgb(var(--c-danger) / <alpha-value>)',
         ink: '#0B0F19',
       },
+      /*
+       * 全局字体栈：只用设备原生系统字体，不写死任何中文商业字体名。
+       * `system-ui` 在 Android WebView 上会跟随用户当前系统字体
+       * （MiSans / Roboto / Noto Sans 等），写死 `"Microsoft YaHei"` 会把它覆盖掉。
+       * 等宽字体不在此处声明，沿用 Tailwind 默认的 ui-monospace 栈。
+       */
       fontFamily: {
-        sans: [
-          '-apple-system',
-          'BlinkMacSystemFont',
-          '"Segoe UI"',
-          '"PingFang SC"',
-          '"Hiragino Sans GB"',
-          '"Microsoft YaHei"',
-          'sans-serif',
-        ],
+        sans: ['system-ui', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'Roboto', 'sans-serif'],
       },
       keyframes: {
         'slide-up': {

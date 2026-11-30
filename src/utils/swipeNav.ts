@@ -1,11 +1,9 @@
-import { useRef, type TouchEvent as ReactTouchEvent } from 'react';
-
 /**
- * 左右滑动切页：判定 + 手势。
+ * 左右滑动切页：判定。
  *
- * 这一层只回答两件事：
- *   1. `decideSwipe`（纯函数）：这一次抬手**该不该**切页、切哪一边；
- *   2. `useSwipePager`（DOM）：把手指位移跟手地画到页面上。
+ * 这一层只回答一件事：`decideSwipe`（纯函数）——这一次抬手**该不该**切页、切哪一边。
+ * 跟手位移与松手过渡已经随主 Tab 滑动重构搬进 `App.tsx` 的 `useMainTabSwipe`，
+ * 这里不再持有任何 DOM / 手势状态。
  *
  * 切页本身由调用方执行（改 tab），这里不碰任何业务状态。
  *
@@ -19,11 +17,6 @@ import { useRef, type TouchEvent as ReactTouchEvent } from 'react';
 export const SWIPE_EDGE_PX = 28;
 /** 触发切页的最小横向位移 */
 export const SWIPE_MIN_DISTANCE = 56;
-/** 跟手位移的阻尼与上限：只露出一小段，避免拖出一大块空白 */
-const FOLLOW_RATIO = 0.45;
-const FOLLOW_MAX_PX = 72;
-/** 超过这个位移才锁定为横向手势，用来区分「点一下」和「划一下」 */
-const AXIS_LOCK_PX = 8;
 
 export type SwipeDirection = 'next' | 'prev';
 
@@ -98,133 +91,4 @@ export function hasHorizontalScroller(
     node = node.parentElement;
   }
   return false;
-}
-
-/**
- * 手指落在输入控件 / 可编辑区时不接管手势（规范第 5 条的「输入焦点内」）。
- * 拖选文字、调滑块这类操作要留给控件自己，不能顺手把页面翻走。
- */
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-}
-
-export interface SwipePagerOptions {
-  /** 当前是否允许切页；false 时连跟手位移都不做 */
-  enabled: boolean;
-  /** 松手且判定成立时调用；切页成功与否由调用方决定（到头了就不动） */
-  onSwipe: (direction: SwipeDirection) => void;
-}
-
-export interface SwipePagerHandlers {
-  onTouchStart: (event: ReactTouchEvent<HTMLElement>) => void;
-  onTouchMove: (event: ReactTouchEvent<HTMLElement>) => void;
-  onTouchEnd: (event: ReactTouchEvent<HTMLElement>) => void;
-  onTouchCancel: () => void;
-}
-
-interface Gesture {
-  el: HTMLElement;
-  startX: number;
-  startY: number;
-  /** 已锁定为横向手势 */
-  horizontal: boolean;
-  /** 本次手势不参与切页（竖向滚动 / 落在边缘 / 落在横滑容器里） */
-  dead: boolean;
-}
-
-/**
- * 跟手位移 + 松手判定。
- *
- * 位移直接写 `element.style.transform`，**不走 state**：
- * 每次 touchmove 触发一次整棵 App 重渲染的话，BP 页那一百多个英雄格子会卡到掉帧。
- * 只有真正切页时才调用 `onSwipe` 让调用方改 tab。
- */
-export function useSwipePager({ enabled, onSwipe }: SwipePagerOptions): SwipePagerHandlers {
-  const gesture = useRef<Gesture | null>(null);
-
-  const reset = (el: HTMLElement): void => {
-    el.style.transition = 'transform 180ms cubic-bezier(0.22, 0.8, 0.3, 1)';
-    el.style.transform = '';
-  };
-
-  return {
-    onTouchStart(event) {
-      gesture.current = null;
-      if (!enabled) return;
-      if (event.touches.length !== 1) return;
-
-      const touch = event.touches[0];
-      if (!touch) return;
-      if (isEdgeTouch(touch.clientX, window.innerWidth)) return;
-      if (isEditableTarget(event.target)) return;
-      if (hasHorizontalScroller(event.target, event.currentTarget)) return;
-
-      gesture.current = {
-        el: event.currentTarget,
-        startX: touch.clientX,
-        startY: touch.clientY,
-        horizontal: false,
-        dead: false,
-      };
-    },
-
-    onTouchMove(event) {
-      const g = gesture.current;
-      if (!g || g.dead) return;
-      const touch = event.touches[0];
-      if (!touch) return;
-
-      const dx = touch.clientX - g.startX;
-      const dy = touch.clientY - g.startY;
-
-      if (!g.horizontal) {
-        if (Math.abs(dx) > AXIS_LOCK_PX && Math.abs(dx) > Math.abs(dy)) {
-          g.horizontal = true;
-        } else if (Math.abs(dy) > AXIS_LOCK_PX) {
-          // 竖向占优：这一下是滚列表，交给浏览器原生滚动，本次手势不再接管
-          g.dead = true;
-          return;
-        } else {
-          return;
-        }
-      }
-
-      const offset = Math.max(-FOLLOW_MAX_PX, Math.min(FOLLOW_MAX_PX, dx * FOLLOW_RATIO));
-      g.el.style.transition = 'none';
-      g.el.style.transform = `translate3d(${offset}px, 0, 0)`;
-    },
-
-    onTouchEnd(event) {
-      const g = gesture.current;
-      gesture.current = null;
-      if (!g || g.dead) return;
-
-      const touch = event.changedTouches[0];
-      if (!touch) {
-        reset(g.el);
-        return;
-      }
-
-      const direction = decideSwipe({
-        start: { x: g.startX, y: g.startY },
-        end: { x: touch.clientX, y: touch.clientY },
-        viewportWidth: window.innerWidth,
-        enabled,
-        // 落点判定已经在 touchstart 做过，这里不再重复查 DOM
-        inHorizontalScroller: false,
-      });
-
-      reset(g.el);
-      if (direction) onSwipe(direction);
-    },
-
-    onTouchCancel() {
-      const g = gesture.current;
-      gesture.current = null;
-      if (g) reset(g.el);
-    },
-  };
 }

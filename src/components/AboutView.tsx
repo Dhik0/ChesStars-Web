@@ -17,6 +17,7 @@ import {
   Github,
   MessageCircle,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Upload,
   Users,
@@ -161,14 +162,21 @@ interface AboutViewProps {
   qqGroupUrl: string | null;
   /** 有子页推入时，底层主界面微微左移 */
   subpageOpen: boolean;
+  /** Web 更新提示位于流光上方，不把流光的起点顶下去。 */
+  topBanner?: ReactNode;
   onCheckUpdate: () => Promise<UpdateCheckOutcome>;
   /** 打开更新说明弹窗 */
   onShowUpdate: () => void;
   /** 推入「引用」二级子页 */
   onOpenCredits: () => void;
+  /** 推入「隐私政策」二级子页 */
+  onOpenPrivacy: () => void;
   /** 导入成功：App 负责重新载入（偏好与战绩都已换成备份里的） */
   onImported: () => void;
 }
+
+/** 关于页可推入的二级子页 */
+export type AboutPage = 'credits' | 'privacy';
 
 interface Notice {
   tone: 'ok' | 'warn' | 'error';
@@ -253,11 +261,10 @@ function Row({
  * 「关于」一级页面（底部导航第四个 Tab）。
  *
  * 顶部是一层滚动驱动的层叠 Hero：流体光晕与图标 / 名称 / 版本号
- * 都钉在视口顶部，列表整体压在上层，向上滚动时直接从 Hero 上平滑掠过。
+ * 都锚在滚动容器外，列表从 Hero 上方掠过，下拉回弹也不会带走顶部流光。
  * 下面按开发者 / 讨论 / 应用与数据 / 项目分四组大圆角卡片。
  *
- * 滚动行为：Hero 与氛围光随滚动距离渐隐 + 轻微视差，全部由 rAF 直写 transform /
- * opacity，不经过 state；关于主 Tab 由 App 隐藏顶部通用遮罩，让氛围光从屏幕顶边铺开。
+ * 滚动行为：Hero 视差与流光淡出由 rAF 直写 transform / opacity，不经过 state。
  *
  * 这里的「检查更新 / 仓库 / 社群」等文案直接复用 settings.* 词条——
  * 它们已经从设置页整体搬到这里，没必要在词库里存两份一模一样的句子。
@@ -267,9 +274,11 @@ export default function AboutView({
   updateInfo,
   qqGroupUrl,
   subpageOpen,
+  topBanner,
   onCheckUpdate,
   onShowUpdate,
   onOpenCredits,
+  onOpenPrivacy,
   onImported,
 }: AboutViewProps) {
   const { t, lang } = useTranslation();
@@ -307,15 +316,11 @@ export default function AboutView({
 
     const setPull = (distance: number, dragging: boolean) => {
       const foreground = foregroundRef.current;
-      const glow = glowRef.current;
-      if (!foreground || !glow) return;
+      if (!foreground) return;
 
       const dy = reduced ? 0 : Math.min(180, Math.max(0, distance));
       foreground.classList.toggle('about-pull-active', dragging && !reduced);
-      glow.classList.toggle('about-pull-active', dragging && !reduced);
       foreground.style.transform = `translate3d(0, ${dy}px, 0)`;
-      const glowHeight = Math.max(1, glow.clientHeight);
-      glow.style.transform = `scaleY(${1 + dy / glowHeight})`;
       pullActive = dy > 0;
     };
 
@@ -380,10 +385,7 @@ export default function AboutView({
       touchStartedAtTop = false;
       touchDelta = 0;
       if (hadPull) setPull(0, false);
-      else {
-        foregroundRef.current?.classList.remove('about-pull-active');
-        glowRef.current?.classList.remove('about-pull-active');
-      }
+      else foregroundRef.current?.classList.remove('about-pull-active');
     };
 
     const onMotionChange = () => {
@@ -410,11 +412,10 @@ export default function AboutView({
       if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
       const foreground = foregroundRef.current;
-      const glow = glowRef.current;
-      foreground?.classList.remove('about-pull-active');
-      glow?.classList.remove('about-pull-active');
-      if (foreground) foreground.style.transform = 'translate3d(0, 0, 0)';
-      if (glow) glow.style.transform = 'scaleY(1)';
+      if (foreground) {
+        foreground.classList.remove('about-pull-active');
+        foreground.style.transform = 'translate3d(0, 0, 0)';
+      }
     };
   }, []);
 
@@ -515,32 +516,34 @@ export default function AboutView({
         subpageOpen ? 'settings-underlay' : ''
       }`}
     >
+      <div className="pointer-events-none absolute inset-0 z-0">
+        <AboutMeshGlow
+          glowRef={glowRef}
+          heroRef={heroRef}
+          scrollVisibility={meshScrollVisibility}
+          covered={subpageOpen}
+          heroPaddingTop="env(safe-area-inset-top, 0px)"
+        >
+          <div className="about-hero-icon flex h-[84px] w-[84px] shrink-0 items-center justify-center rounded-[24px]">
+            <ChesMark />
+          </div>
+          <h1 className="mt-4 text-[30px] font-medium tracking-tight">{APP_NAME}</h1>
+          <p className="about-hero-version mt-1.5 text-[13px]">v{APP_VERSION}</p>
+        </AboutMeshGlow>
+      </div>
+
+      {topBanner && (
+        <div className="relative z-20 shrink-0 pt-[env(safe-area-inset-top,0px)] [&_.safe-top-banner]:pt-0">
+          <div className="bg-app">{topBanner}</div>
+        </div>
+      )}
       <div
         ref={scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+        className="relative z-10 min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
-        {/*
-          滞留舞台：高度 0 的 sticky 容器，两个绝对定位子层（氛围光 / Hero）不参与
-          列表排版，滚动时钉在视口顶部，只靠 transform / opacity 变化，不触发 React 重绘。
-        */}
-        <div className="pointer-events-none sticky top-0 z-0 h-0">
-          <AboutMeshGlow
-            glowRef={glowRef}
-            heroRef={heroRef}
-            scrollVisibility={meshScrollVisibility}
-            covered={subpageOpen}
-          >
-            <div className="about-hero-icon flex h-[84px] w-[84px] shrink-0 items-center justify-center rounded-[24px]">
-              <ChesMark />
-            </div>
-            <h1 className="mt-4 text-[30px] font-medium tracking-tight">{APP_NAME}</h1>
-            <p className="about-hero-version mt-1.5 text-[13px]">v{APP_VERSION}</p>
-          </AboutMeshGlow>
-        </div>
-
         <div
           ref={foregroundRef}
-          className="about-foreground about-pull-layer relative z-10 px-4 pb-8"
+          className="about-foreground about-pull-layer px-4"
           style={{ paddingTop: CONTENT_TOP, willChange: 'transform' }}
         >
           {/* 开发者 */}
@@ -708,6 +711,12 @@ export default function AboutView({
               onClick={onOpenCredits}
               trailing={<ChevronRight size={22} className="shrink-0 text-faint" />}
             />
+            <Row
+              icon={<ShieldCheck size={22} />}
+              title={t('about.privacy')}
+              onClick={onOpenPrivacy}
+              trailing={<ChevronRight size={22} className="shrink-0 text-faint" />}
+            />
           </Group>
 
           {/* 合规兜底：英雄头像与（可选的）Fan Kit 音效都属于 Supercell 的玩家内容 */}
@@ -732,15 +741,21 @@ export default function AboutView({
 }
 
 /* ------------------------------------------------------------------ *
- * 二级子页：引用
+ * 二级子页：引用 / 隐私政策
  * ------------------------------------------------------------------ */
 
 /**
- * 推入式「引用」子页：整屏从右侧滑入，底层关于页左移压暗（与设置二级子页同一套）。
+ * 推入式二级子页：整屏从右侧滑入，底层关于页左移压暗（与设置二级子页同一套）。
  * 返回箭头 / 跟手右滑 / 系统返回键都走同一条 260ms 曲线，动画播完才让 App 卸载 DOM。
+ *
+ * 「引用」与「隐私政策」共用这一个壳：入场动效、右滑返回、返回键优先级完全一致，
+ * 只有标题与正文内容不同。
  */
-export const AboutSubpage = forwardRef<{ requestClose: () => void }, { onBack: () => void }>(
-  function AboutSubpage({ onBack }, ref) {
+export const AboutSubpage = forwardRef<
+  { requestClose: () => void },
+  { page: AboutPage; onBack: () => void }
+>(
+  function AboutSubpage({ page, onBack }, ref) {
     const { t } = useTranslation();
     const pageRef = useRef<HTMLDivElement | null>(null);
     const scrimRef = useRef<HTMLDivElement | null>(null);
@@ -805,7 +820,10 @@ export const AboutSubpage = forwardRef<{ requestClose: () => void }, { onBack: (
           style={{ touchAction: 'pan-y' }}
           {...swipeHandlers}
         >
-          <header className="subpage-head">
+          <header
+            className="subpage-head"
+            style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
+          >
             <button
               type="button"
               onClick={requestClose}
@@ -814,31 +832,46 @@ export const AboutSubpage = forwardRef<{ requestClose: () => void }, { onBack: (
             >
               <ArrowLeft size={22} strokeWidth={2.2} />
             </button>
-            <h1 className="page-title font-medium">{t('about.credits')}</h1>
+            <h1 className="page-title font-medium">
+              {t(page === 'credits' ? 'about.credits' : 'about.privacy')}
+            </h1>
           </header>
 
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-8">
-            {/* 顶部说明卡：单独一张 20px 圆角卡，只讲一句致谢 */}
-            <div className="m3-group mb-7">
-              <div className="m3-item px-4 py-3.5">
-                <p className="text-[13.5px] leading-relaxed text-muted">
-                  {t('about.creditsIntro')}
-                </p>
-              </div>
-            </div>
+            {page === 'credits' ? (
+              <>
+                {/* 顶部说明卡：单独一张 20px 圆角卡，只讲一句致谢 */}
+                <div className="m3-group mb-7">
+                  <div className="m3-item px-4 py-3.5">
+                    <p className="text-[13.5px] leading-relaxed text-muted">
+                      {t('about.creditsIntro')}
+                    </p>
+                  </div>
+                </div>
 
-            {/* 引用项目：分段组合卡片，点一行去对应官网 / 仓库 */}
-            <Group label={t('about.creditsSection')}>
-              {CREDITS.map((item) => (
-                <Row
-                  key={item.url}
-                  title={item.name}
-                  subtitle={item.url.replace(/^https?:\/\//, '')}
-                  onClick={() => openExternal(item.url)}
-                  trailing={<ExternalLink size={20} className="shrink-0 text-faint" />}
-                />
-              ))}
-            </Group>
+                {/* 引用项目：分段组合卡片，点一行去对应官网 / 仓库 */}
+                <Group label={t('about.creditsSection')}>
+                  {CREDITS.map((item) => (
+                    <Row
+                      key={item.url}
+                      title={item.name}
+                      subtitle={item.url.replace(/^https?:\/\//, '')}
+                      onClick={() => openExternal(item.url)}
+                      trailing={<ExternalLink size={20} className="shrink-0 text-faint" />}
+                    />
+                  ))}
+                </Group>
+              </>
+            ) : (
+              /* 隐私政策：只有一句结论，一张卡就够，不做分组 */
+              <div className="m3-group">
+                <div className="m3-item px-4 py-3.5">
+                  <p className="text-[13.5px] leading-relaxed text-muted">
+                    {t('about.privacyBody')}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
 
           <PageVeil />

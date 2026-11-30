@@ -5,14 +5,9 @@ import { orderTag, baseScoreColor, formatPickRate, themeAccent } from '../utils/
 import { useTheme } from '../utils/useTheme';
 import { useTranslation } from '../i18n';
 import Avatar from './Avatar';
-import BlockedToggle from './BlockedToggle';
 
 interface BrawlerDetailProps {
   candidate: Candidate;
-  /** 该英雄是否已被本人屏蔽（只影响选人推荐栏的展示） */
-  blocked: boolean;
-  /** 切换屏蔽状态 */
-  onToggleBlock: () => void;
   onClose: () => void;
 }
 
@@ -28,16 +23,14 @@ function BreakdownRow({
   value,
   weight,
   contribution,
-  hint,
 }: {
   label: string;
   value: number;
   weight: number;
   contribution: number;
-  hint?: string;
 }) {
   return (
-    <div className="mb-2.5">
+    <div className="mb-2">
       <div className="flex items-baseline justify-between gap-2 text-[11px]">
         <span className="shrink-0 text-muted">
           {label}
@@ -54,18 +47,12 @@ function BreakdownRow({
           style={{ width: `${Math.max(2, Math.min(100, value))}%`, backgroundColor: barColor(value) }}
         />
       </div>
-      {hint && <p className="mt-0.5 text-[10px] leading-tight text-faint">{hint}</p>}
     </div>
   );
 }
 
 /** 加减分拆解弹窗：拒绝黑盒，每一分都能追到来源 */
-export default function BrawlerDetail({
-  candidate,
-  blocked,
-  onToggleBlock,
-  onClose,
-}: BrawlerDetailProps) {
+export default function BrawlerDetail({ candidate, onClose }: BrawlerDetailProps) {
   const { t, brawler } = useTranslation();
   const { resolved: theme } = useTheme();
   const classColor = themeAccent(CLASS_COLOR[candidate.cls], theme);
@@ -136,9 +123,6 @@ export default function BrawlerDetail({
         </div>
 
         <div className="px-3 pt-3">
-          {/* 个人屏蔽开关：已屏蔽时按钮变成「取消屏蔽」，一行小字说明影响范围 */}
-          <BlockedToggle blocked={blocked} onToggle={onToggleBlock} withHint className="mb-2.5" />
-
           {isBan ? (
             <>
               <BreakdownRow
@@ -146,21 +130,18 @@ export default function BrawlerDetail({
                 value={b.base}
                 weight={norm(b.baseWeight)}
                 contribution={b.baseContribution}
-                hint={t('detail.breakdownBaseHint')}
               />
               <BreakdownRow
                 label={t('detail.breakdownUse')}
                 value={b.counter}
                 weight={norm(b.counterWeight)}
                 contribution={b.counterContribution}
-                hint={t('detail.breakdownUseHint', { p: formatPickRate(candidate.useRate) })}
               />
               <BreakdownRow
                 label={t('detail.breakdownFirst')}
                 value={b.comp}
                 weight={norm(b.compWeight)}
                 contribution={b.compContribution}
-                hint={t('detail.breakdownFirstHint')}
               />
             </>
           ) : (
@@ -170,23 +151,18 @@ export default function BrawlerDetail({
                 value={b.counter}
                 weight={norm(b.counterWeight)}
                 contribution={b.counterContribution}
-                hint={
-                  b.counterWeight === 0 ? t('detail.breakdownCounterOff') : undefined
-                }
               />
               <BreakdownRow
                 label={t('detail.breakdownWr')}
                 value={b.wr ?? 50}
                 weight={norm(b.wrWeight ?? 0)}
                 contribution={b.wrContribution ?? 0}
-                hint={t('detail.breakdownWrHint')}
               />
               <BreakdownRow
                 label={t('detail.breakdownBase')}
                 value={b.base}
                 weight={norm(b.baseWeight)}
                 contribution={b.baseContribution}
-                hint={t('detail.breakdownBaseHint')}
               />
               <BreakdownRow
                 label={t('detail.breakdownComp')}
@@ -194,7 +170,7 @@ export default function BrawlerDetail({
                 weight={norm(b.compWeight)}
                 contribution={b.compContribution}
               />
-              <div className="mb-2.5 flex items-baseline justify-between text-[11px]">
+              <div className="mb-2 flex items-baseline justify-between text-[11px]">
                 <span className="text-muted">{t('detail.orderAdj')}</span>
                 <span
                   className={

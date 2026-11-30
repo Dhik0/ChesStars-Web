@@ -3,15 +3,11 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { validateMeta, type BrawlMeta } from '../types/meta';
 import { buildIndex, getClass } from '../data/metaIndex';
-import { counterDetail } from '../utils/draftEngine';
 import { objectiveKindOf, type MatchRecord } from './matchHistoryStore';
 import {
-  BP_EDGE_CAP_PP,
   GRADE_ORDER,
   GRADE_SYMBOL,
   archetypeOf,
-  bpContextOf,
-  bpEdgeOf,
   displayKdOf,
   evaluatePlayer,
   flipResult,
@@ -19,13 +15,9 @@ import {
   gamesOfScore,
   gradeOf,
   kdOf,
-  netBpEdgeOf,
   reviewMatch,
-  tagsOf,
-  type BpContext,
   type GradeContext,
   type PlayerEvalInput,
-  type PlayerReview,
 } from './reviewEngine';
 
 /**
@@ -55,64 +47,9 @@ function baseInput(over: Partial<PlayerEvalInput> = {}): PlayerEvalInput {
     score: '2:0',
     mode: 'gemGrab',
     brawlerClass: 'DAMAGE',
-    mapWinRate: 0.5,
-    matchupDelta: 0,
     ...over,
   };
 }
-
-/* ------------------------------------------------------------------ *
- * 1. 情境规则
- * ------------------------------------------------------------------ */
-
-describe('BP 难度与情境规则', () => {
-  it('逆风对位打赢，拿 !!', () => {
-    const player = evaluatePlayer(
-      baseInput({
-        stat: { kills: 14, deaths: 3, damage: 36000 },
-        mapWinRate: 0.42, // -8pp
-        matchupDelta: -4, // 合计 -12pp
-      }),
-    );
-    expect(player.bpContext).toBe('disadvantaged');
-    expect(player.grade).toBe('brilliant');
-    expect(player.score).toBeGreaterThanOrEqual(70);
-  });
-
-  it('优势对位打崩并落败，拿 ??（不是靠「全场断层」那条兜底）', () => {
-    const player = evaluatePlayer(
-      baseInput({
-        stat: { kills: 6, deaths: 5, damage: 18000 },
-        result: 'loss',
-        score: '0:2',
-        mapWinRate: 0.58,
-        matchupDelta: 5,
-      }),
-    );
-    expect(player.bpContext).toBe('advantaged');
-    expect(player.score).toBeGreaterThan(30);
-    expect(player.score).toBeLessThanOrEqual(40);
-    expect(player.grade).toBe('blunder');
-  });
-
-  it('对位强度钳制在 ±25pp，分档阈值 3pp', () => {
-    expect(bpEdgeOf(0.5, 0)).toBe(0);
-    expect(bpEdgeOf(0.5, 60)).toBe(BP_EDGE_CAP_PP);
-    expect(bpEdgeOf(0.5, -60)).toBe(-BP_EDGE_CAP_PP);
-    expect(bpContextOf(-3)).toBe('disadvantaged');
-    expect(bpContextOf(3)).toBe('advantaged');
-    expect(bpContextOf(2.9)).toBe('neutral');
-    expect(bpContextOf(-2.9)).toBe('neutral');
-  });
-
-  it('优势对位打得好也不额外加分（顺风打出来是本分）', () => {
-    const neutral = evaluatePlayer(baseInput({ stat: { kills: 10, deaths: 3, damage: 32000 } }));
-    const advantaged = evaluatePlayer(
-      baseInput({ stat: { kills: 10, deaths: 3, damage: 32000 }, mapWinRate: 0.58, matchupDelta: 6 }),
-    );
-    expect(advantaged.score).toBe(neutral.score);
-  });
-});
 
 /* ------------------------------------------------------------------ *
  * 2. 局数归一化
@@ -418,7 +355,7 @@ describe('整局复盘', () => {
     expect(review.allyReviews[2]!.score).toBeNull();
     // 占比要求三人齐全，缺一个就整队关闭
     expect(review.allyReviews[0]!.metrics!.damageShare).toBeNull();
-    expect(review.tags).toContain('incomplete');
+    expect(review.allyReviews[2]!.grade).toBeNull();
 
     const rated = review.allyReviews.filter((p) => p.score !== null);
     const avg = Math.round(rated.reduce((sum, p) => sum + (p.score ?? 0), 0) / rated.length);
@@ -440,7 +377,7 @@ describe('整局复盘', () => {
       })),
     });
     expect(review.allyAvgScore).toBeNull();
-    expect(review.tags).toContain('incomplete');
+    expect(review.allyReviews.every((p) => p.grade === null)).toBe(true);
     expect(review.enemyAvgScore).not.toBeNull();
   });
 
@@ -456,7 +393,7 @@ describe('整局复盘', () => {
 });
 
 /* ------------------------------------------------------------------ *
- * 8. 对称性：敌方镜像胜负 / 比分 / 对位对象
+ * 8. 对称性：敌方镜像胜负 / 比分
  * ------------------------------------------------------------------ */
 
 describe('敌方对称评级', () => {
@@ -496,34 +433,12 @@ describe('敌方对称评级', () => {
       },
       mode: record.mode,
       brawlerClass: getClass(IDX, Number(enemy.brawlerId)),
-      mapWinRate: enemy.mapWinRate,
-      matchupDelta: enemy.matchupDelta,
     };
 
     // 我方 win 2:1 → 敌方 loss 1:2
     expect(evaluatePlayer({ ...common, result: 'loss', score: '1:2' }).score).toBe(enemy.score);
   });
 
-  it('敌方 BP 难度按我方 3 人计算（而不是按敌方队友）', () => {
-    const record = realRecord();
-    const review = reviewMatch(IDX, record);
-    const enemy = review.enemyReviews[0]!;
-    const allyIds = record.allyPicks.map((p) => Number(p.brawlerId));
-    const expected = counterDetail(
-      IDX,
-      record.mapId,
-      record.mode,
-      Number(enemy.brawlerId),
-      allyIds,
-    );
-
-    if (expected.trustedCount > 0) {
-      expect(enemy.matchupDelta).not.toBeNull();
-      expect(enemy.matchupDelta!).toBeCloseTo(expected.avgDelta, 0);
-    } else {
-      expect(enemy.matchupDelta).toBeNull();
-    }
-  });
 });
 
 /* ------------------------------------------------------------------ *
@@ -533,75 +448,62 @@ describe('敌方对称评级', () => {
 describe('评级映射', () => {
   const g = (
     score: number,
-    context: BpContext,
     result: 'win' | 'loss',
     extra: Partial<GradeContext> = {},
-  ) => gradeOf({ score, context, result, ...extra });
+  ) => gradeOf({ score, result, ...extra });
 
   it('常规档位按分数落档', () => {
-    expect(g(70, 'neutral', 'win')).toBe('good');
-    expect(g(50, 'neutral', 'loss')).toBe('inaccuracy');
-    expect(g(35, 'neutral', 'loss')).toBe('mistake');
-    expect(g(20, 'neutral', 'loss')).toBe('blunder');
+    expect(g(70, 'win')).toBe('good');
+    expect(g(50, 'loss')).toBe('inaccuracy');
+    expect(g(35, 'loss')).toBe('mistake');
+    expect(g(20, 'loss')).toBe('blunder');
   });
 
-  it('妙手：逆风赢 70 分即可，或断层统治（≥92 且 👑 / ≥95）', () => {
-    expect(g(70, 'disadvantaged', 'win')).toBe('brilliant');
-    expect(g(69, 'disadvantaged', 'win')).toBe('good');
-    expect(g(92, 'neutral', 'win')).toBe('great');
-    expect(g(92, 'neutral', 'win', { isStarPlayer: true })).toBe('brilliant');
-    expect(g(95, 'neutral', 'win')).toBe('brilliant');
+  it('妙手：断层统治（≥92 且 👑 / ≥95）', () => {
+    expect(g(92, 'win')).toBe('great');
+    expect(g(92, 'win', { isStarPlayer: true })).toBe('brilliant');
+    expect(g(95, 'win')).toBe('brilliant');
+    expect(g(91, 'win', { isStarPlayer: true })).toBe('great');
   });
 
-  it('好棋：👑 良好 / 非顺风局 ≥80 / 机制最高带队取胜', () => {
-    expect(g(78, 'neutral', 'win', { isStarPlayer: true })).toBe('great');
-    expect(g(85, 'neutral', 'win')).toBe('great');
-    expect(g(75, 'neutral', 'win', { objectiveLeader: true, kdRatio: 1.2 })).toBe('great');
-    // 顺风局不吃「非顺风 ≥80」这条
-    expect(g(85, 'advantaged', 'win')).not.toBe('great');
+  it('好棋：👑 良好 / ≥80 / 机制最高带队取胜', () => {
+    expect(g(78, 'win', { isStarPlayer: true })).toBe('great');
+    expect(g(85, 'win')).toBe('great');
+    expect(g(75, 'win', { objectiveLeader: true, kdRatio: 1.2 })).toBe('great');
+    // 79 分既没到 ≥80，也没拿 👑 / 机制最高 → 落到最佳档
+    expect(g(79, 'win')).toBe('best');
   });
 
   it('好棋的机制分支有底分与躺赢保护', () => {
     // 0/6 捡漏进 1 球：机制最高 + 赢，但面板太差，不能拿 !
-    expect(g(60, 'neutral', 'win', { objectiveLeader: true, kdRatio: 0 })).toBe('good');
+    expect(g(60, 'win', { objectiveLeader: true, kdRatio: 0 })).toBe('good');
     // 底分保护：低于 65 一律不进 !
-    expect(g(64, 'neutral', 'win', { objectiveLeader: true, kdRatio: 2 })).toBe('good');
-    expect(g(65, 'neutral', 'win', { objectiveLeader: true, kdRatio: 2 })).toBe('great');
-  });
-
-  it('错失良机：优势对位输了但没崩', () => {
-    expect(g(60, 'advantaged', 'loss')).toBe('miss');
-    expect(g(41, 'advantaged', 'loss')).toBe('miss');
-    expect(g(40, 'advantaged', 'loss')).toBe('blunder');
+    expect(g(64, 'win', { objectiveLeader: true, kdRatio: 2 })).toBe('good');
+    expect(g(65, 'win', { objectiveLeader: true, kdRatio: 2 })).toBe('great');
   });
 
   it('错失良机的「机制拖后腿」只发给面板尚可的人', () => {
     const panelOk = { objectiveWeak: true, kdRatio: 1.2, damageShare: 0.32 };
-    expect(g(60, 'neutral', 'loss', panelOk)).toBe('miss');
+    expect(g(60, 'loss', panelOk)).toBe('miss');
     // 非败局不触发
-    expect(g(60, 'neutral', 'win', panelOk)).toBe('good');
+    expect(g(60, 'win', panelOk)).not.toBe('miss');
     // K/D 0.6（6/10）或 0.8（4/5）的低效输局，直接落常规档
-    expect(g(60, 'neutral', 'loss', { ...panelOk, kdRatio: 0.6 })).toBe('good');
-    expect(g(60, 'neutral', 'loss', { ...panelOk, kdRatio: 0.8 })).toBe('good');
+    expect(g(60, 'loss', { ...panelOk, kdRatio: 0.6 })).toBe('good');
+    expect(g(60, 'loss', { ...panelOk, kdRatio: 0.8 })).toBe('good');
     // 伤害占比垫底（< 25%）同样不触发
-    expect(g(60, 'neutral', 'loss', { ...panelOk, damageShare: 0.2 })).toBe('good');
+    expect(g(60, 'loss', { ...panelOk, damageShare: 0.2 })).toBe('good');
   });
 
-  it('谱着：优势对位 + 稳稳赢下（无 carry、无机制最高）', () => {
-    expect(g(65, 'advantaged', 'win')).toBe('book');
-    expect(g(55, 'advantaged', 'win')).toBe('book');
+  it('谱着：赢局里按剧本走完（无 carry、无机制最高）', () => {
+    expect(g(65, 'win')).toBe('book');
+    expect(g(55, 'win')).toBe('book');
     // 拿了 👑 或机制最高就不算「按剧本」
-    expect(g(65, 'advantaged', 'win', { isStarPlayer: true })).toBe('good');
-    expect(g(65, 'advantaged', 'win', { objectiveLeader: true })).toBe('good');
+    expect(g(65, 'win', { isStarPlayer: true })).toBe('good');
+    expect(g(65, 'win', { objectiveLeader: true })).toBe('good');
     // 分数太低 / 太高都不进谱着
-    expect(g(50, 'advantaged', 'win')).not.toBe('book');
-    expect(g(78, 'advantaged', 'win')).toBe('best');
-  });
-
-  it('错失良机：优势对位输了但没崩', () => {
-    expect(g(60, 'advantaged', 'loss')).toBe('miss');
-    expect(g(41, 'advantaged', 'loss')).toBe('miss');
-    expect(g(40, 'advantaged', 'loss')).toBe('blunder');
+    expect(g(54, 'win')).not.toBe('book');
+    expect(g(70, 'win')).toBe('good');
+    expect(g(78, 'win')).toBe('best');
   });
 
   it('九档符号齐全', () => {
@@ -945,47 +847,5 @@ describe('金库拆箱流保护', () => {
       }),
     );
     expect(boxer.score!).toBeGreaterThan(killer.score!);
-  });
-});
-
-describe('整局净 BP 判定', () => {
-  const fakePlayer = (over: Partial<PlayerReview>): PlayerReview => ({
-    brawlerId: '1',
-    side: 'ally',
-    archetype: 'damage_controller',
-    isSelf: false,
-    isStarPlayer: false,
-    hasData: true,
-    grade: 'good',
-    score: 60,
-    bpContext: 'neutral',
-    edgePp: 0,
-    mapWinRate: null,
-    matchupDelta: null,
-    objectiveKind: null,
-    metrics: null,
-    highlights: [],
-    ...over,
-  });
-
-  it('净 BP 差不足 3pp 时不记「顺风翻车」', () => {
-    const players = [fakePlayer({ bpContext: 'advantaged', grade: 'miss' })];
-    expect(tagsOf(players, 'loss', -1)).not.toContain('throw');
-    expect(tagsOf(players, 'loss', 2.9)).not.toContain('throw');
-    expect(tagsOf(players, 'loss', 3)).toContain('throw');
-  });
-
-  it('净 BP 差不足 3pp 时不记「逆风翻盘」', () => {
-    const players = [fakePlayer({ bpContext: 'disadvantaged', grade: 'brilliant' })];
-    expect(tagsOf(players, 'win', 1)).not.toContain('comeback');
-    expect(tagsOf(players, 'win', -2.9)).not.toContain('comeback');
-    expect(tagsOf(players, 'win', -3)).toContain('comeback');
-  });
-
-  it('netBpEdgeOf = 我方平均 edge − 敌方平均 edge', () => {
-    const ally = [fakePlayer({ edgePp: 6 }), fakePlayer({ edgePp: 3 })];
-    const enemy = [fakePlayer({ edgePp: -3 }), fakePlayer({ edgePp: 0 })];
-    // 4.5 - (-1.5) = 6
-    expect(netBpEdgeOf(ally, enemy)).toBeCloseTo(6, 5);
   });
 });

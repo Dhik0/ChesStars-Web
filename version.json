@@ -1,8 +1,9 @@
 {
-  "version": "2.0.0",
-  "releaseUrl": "https://github.com/Dhik0/ChesStars/releases/tag/v2.0.0",
-  "apkUrl": "https://github.com/Dhik0/ChesStars/releases/download/v2.0.0/ChesStars-v2.0.0.apk",
+  "version": "2.1.0",
+  "androidVersion": "3.0.0",
+  "releaseUrl": "https://github.com/Dhik0/ChesStars/releases/tag/v2.1.0",
+  "apkUrl": "https://github.com/Dhik0/ChesStars/releases/download/v2.1.0/ChesStars-v.2.1.0.apk",
   "mirrorPrefixes": ["https://ghfast.top/", "https://gh-proxy.com/"],
   "qqGroupUrl": "https://qm.qq.com/q/yJm7ocJ5fO",
-  "notes": "## 更新\n- 精简设置与关于页冗余信息\n- 升级UI界面\n- 新增复盘功能"
+  "notes": "## 更新\n- 支持按复盘评级单独导入自定义音效与音量调节\n- 新增得分展示间隔设置与战绩精确/大致数值切换\n- 优化了使用体验"
 }
