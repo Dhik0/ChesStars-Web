@@ -149,6 +149,7 @@ export const RARITY_BY_ID: Record<number, RarityKey> = {
   16000085: 'legendary', // KENJI
   16000099: 'legendary', // PIERCE
   16000107: 'legendary', // NORI
+  16000111: 'legendary', // THUNDER FROGS
   // 超传奇
   16000094: 'ultraLegendary', // KAZE
   16000102: 'ultraLegendary', // SIRIUS
